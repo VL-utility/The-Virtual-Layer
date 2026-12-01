@@ -37,6 +37,16 @@ Invariants enforced across all rings:
 - `verifiers/` — Standalone zero-import verifiers (`audit.py` and `audit.mjs`).
 - `tests/` — Phase 0–9 verification suites, including exact action-observer refinement.
 
+## Finite observer-refinement certificates
+
+The `vl.observer_refinement` module records and replays finite evidence that
+a refined sensor signature factors through the prior observer signature.
+It requires the existing coarse sensor instances to remain unchanged, records
+both signatures over the same identified state set, and exposes the observed
+fine-to-coarse factor map. Verification is scoped to those captured states;
+it does not claim unseen-state or global equivalence. See
+[finite observer-refinement certificates](docs/FINITE_OBSERVER_REFINEMENT.md).
+
 ## Cost-optimal finite action-observer refinement
 
 The `vl.action_refinement` module provides an exact, bounded search for a

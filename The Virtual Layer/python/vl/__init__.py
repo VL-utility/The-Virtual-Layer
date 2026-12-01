@@ -4,6 +4,11 @@ and Receiver-Governed Computational Runtime."""
 from __future__ import annotations
 
 from vl.accel import BRIDGE, NativeCoreBridge
+from vl.observer_refinement import (
+    ObserverRefinementCertificate,
+    ObserverRefinementError,
+    certify_observer_refinement,
+)
 from vl.action_refinement import (
     ActionPolicyProblem,
     ActionRefinementError,
@@ -376,6 +381,9 @@ __all__ = [
     "verify_signal8_exhaustive",
     "verify_signed_vi_claim",
     "verify_symplectic_receipt",
+    "ObserverRefinementCertificate",
+    "ObserverRefinementError",
+    "certify_observer_refinement",
     "ActionPolicyProblem",
     "ActionRefinementError",
     "ActionRefinementResult",
