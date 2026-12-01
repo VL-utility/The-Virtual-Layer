@@ -1,0 +1,108 @@
+from dataclasses import replace
+
+import pytest
+
+from vl.action_refinement import CallableSensor
+from vl.observer_refinement import (
+    ObserverRefinementError,
+    certify_observer_refinement,
+)
+
+
+def test_finite_refinement_certificate_proves_factorization_on_captured_ground():
+    coarse = CallableSensor("parity", lambda state: state % 2)
+    exact = CallableSensor("exact-state", lambda state: state)
+    states = (0, 1, 2, 3, 4)
+
+    certificate = certify_observer_refinement(
+        states,
+        coarse_sensors=(coarse,),
+        refined_sensors=(coarse, exact),
+        state_ids=("s0", "s1", "s2", "s3", "s4"),
+    )
+
+    assert certificate.verify()
+    assert certificate.state_count == len(states)
+    assert certificate.coarse_sensor_names == ("parity",)
+    assert certificate.refined_sensor_names == ("parity", "exact-state")
+    assert certificate.project_refined_signature((1, 3)) == (1,)
+    assert certificate.factor_map[(1, 3)] == (1,)
+    assert certificate.replay(
+        states,
+        coarse_sensors=(coarse,),
+        refined_sensors=(coarse, exact),
+        state_ids=("s0", "s1", "s2", "s3", "s4"),
+    )
+
+
+def test_finite_refinement_certificate_accepts_more_information_not_just_one_split():
+    coarse = CallableSensor("parity", lambda state: state % 2)
+    first = CallableSensor("quotient", lambda state: state // 2)
+    refined = (coarse, first)
+
+    certificate = certify_observer_refinement(
+        (0, 1, 2, 3),
+        coarse_sensors=(coarse,),
+        refined_sensors=refined,
+    )
+
+    # Equal refined views must always project to equal coarse views.
+    for left in certificate.refined_signatures:
+        for right in certificate.refined_signatures:
+            if left == right:
+                assert certificate.project_refined_signature(left) == certificate.project_refined_signature(right)
+
+
+def test_refinement_certificate_rejects_sensor_substitution_under_same_name():
+    coarse = CallableSensor("parity", lambda state: state % 2)
+    substitute = CallableSensor("parity", lambda state: state)
+    exact = CallableSensor("exact", lambda state: state)
+
+    with pytest.raises(ObserverRefinementError, match="same sensor instance"):
+        certify_observer_refinement(
+            (0, 1, 2),
+            coarse_sensors=(coarse,),
+            refined_sensors=(substitute, exact),
+        )
+
+
+def test_refinement_certificate_rejects_missing_coarse_sensor():
+    coarse = CallableSensor("coarse", lambda state: state % 2)
+    fine = CallableSensor("fine", lambda state: state)
+
+    with pytest.raises(ObserverRefinementError, match="omits coarse sensor"):
+        certify_observer_refinement(
+            (0, 1),
+            coarse_sensors=(coarse,),
+            refined_sensors=(fine,),
+        )
+
+
+def test_refinement_certificate_rejects_unhashable_readings_and_duplicate_ids():
+    bad = CallableSensor("bad", lambda _state: [0, 1])
+    with pytest.raises(ObserverRefinementError, match="unhashable"):
+        certify_observer_refinement((0,), (), (bad,))
+
+    coarse = CallableSensor("coarse", lambda state: state % 2)
+    with pytest.raises(ObserverRefinementError, match="unique"):
+        certify_observer_refinement(
+            (0, 1),
+            (coarse,),
+            (coarse,),
+            state_ids=("same", "same"),
+        )
+
+
+def test_certificate_detects_tampered_signature_rows():
+    coarse = CallableSensor("coarse", lambda state: state % 2)
+    fine = CallableSensor("fine", lambda state: state)
+    certificate = certify_observer_refinement(
+        (0, 1, 2),
+        (coarse,),
+        (coarse, fine),
+    )
+    forged = replace(
+        certificate,
+        coarse_signatures=((0,), (0,), (0,)),
+    )
+    assert not forged.verify()
