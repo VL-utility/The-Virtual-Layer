@@ -49,6 +49,11 @@ it does not claim unseen-state or global equivalence. See
 
 ## Cost-optimal finite action-observer refinement
 
+Each `ActionRefinementResult` also carries a finite factorization
+certificate linking its initial and selected sensor signatures. The witness
+is assembled from the readings cached during search, without invoking sensor
+functions a second time.
+
 The `vl.action_refinement` module provides an exact, bounded search for a
 minimum-cost subset of candidate sensors that makes every observed state fiber
 admit a common safe action. It branches on inclusion-minimal action-conflict

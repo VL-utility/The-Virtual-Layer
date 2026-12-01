@@ -8,6 +8,7 @@ from vl.observer_refinement import (
     ObserverRefinementCertificate,
     ObserverRefinementError,
     certify_observer_refinement,
+    observer_refinement_certificate_from_signatures,
 )
 from vl.action_refinement import (
     ActionPolicyProblem,
@@ -384,6 +385,7 @@ __all__ = [
     "ObserverRefinementCertificate",
     "ObserverRefinementError",
     "certify_observer_refinement",
+    "observer_refinement_certificate_from_signatures",
     "ActionPolicyProblem",
     "ActionRefinementError",
     "ActionRefinementResult",

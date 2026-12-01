@@ -65,6 +65,17 @@ def test_exact_refinement_finds_global_minimum_cost_policy():
     assert result.success is True
     assert result.total_cost == Fraction(4)
     assert {sensor.name for sensor in result.additional_sensors} == {"a-only", "c-only"}
+    assert result.refinement_certificate is not None
+    assert result.refinement_certificate.verify()
+    assert result.refinement_certificate.coarse_sensor_names == ()
+    assert result.refinement_certificate.refined_sensor_names == tuple(
+        sensor.name for sensor in result.selected_sensors
+    )
+    assert result.refinement_certificate.replay(
+        problem.states,
+        coarse_sensors=(),
+        refined_sensors=result.selected_sensors,
+    )
 
     oracle = brute_force_oracle(problem, catalogue)
     assert oracle == (
@@ -86,6 +97,8 @@ def test_initial_observer_can_already_be_action_sufficient():
     assert result.success is True
     assert result.total_cost == Fraction(0)
     assert result.additional_sensors == ()
+    assert result.refinement_certificate is not None
+    assert result.refinement_certificate.verify()
 
 
 def test_node_budget_does_not_promote_partial_search_to_optimal():
