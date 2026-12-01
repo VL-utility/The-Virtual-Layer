@@ -631,7 +631,34 @@ export async function auditWasmNucleus(wasmPath, numRandom = 1000) {
   };
 
   for (let i = 0; i < numRandom; i++) {
-    // 1. LCG jump parity
+    // 1. Exact periodic-ring Rule 90 parity against an independent
+    // step-by-step JavaScript transition (bounded to at most 63 steps).
+    const nCells = Number((nextU64() % 257n) + 1n);
+    const initialCells = Buffer.alloc(nCells);
+    for (let j = 0; j < nCells; j++) {
+      initialCells[j] = Number(nextU64() & 1n);
+    }
+    const rule90Steps = nextU64() % 64n;
+    const expectedCells = Buffer.from(initialCells);
+    for (let tick = 0; tick < Number(rule90Steps); tick++) {
+      const nextCells = Buffer.alloc(nCells);
+      for (let j = 0; j < nCells; j++) {
+        nextCells[j] =
+          expectedCells[(j + nCells - 1) % nCells] ^
+          expectedCells[(j + 1) % nCells];
+      }
+      nextCells.copy(expectedCells);
+    }
+    mem.set(initialCells, inPtr);
+    if (exp.vl_wasm_rule90_navigate_u8(nCells, rule90Steps) !== 0) {
+      throw new AuditError("WASM Rule 90 rejected a valid periodic-ring input");
+    }
+    const actualCells = Buffer.from(mem.subarray(inPtr, inPtr + nCells));
+    if (!actualCells.equals(expectedCells)) {
+      throw new AuditError(`WASM Rule 90 mismatch at iter ${i}, n=${nCells}, steps=${rule90Steps}`);
+    }
+
+    // 2. LCG jump parity
     const m = (nextU64() % ((1n << 61n) - 2n)) + 2n;
     const a = nextU64() % m;
     const c = nextU64() % m;
@@ -658,7 +685,7 @@ export async function auditWasmNucleus(wasmPath, numRandom = 1000) {
       throw new AuditError(`WASM LCG mismatch at iter ${i}: ${wasmLcg} != ${expectedLcg}`);
     }
 
-    // 2. Reversible cubic shear round-trip
+    // 3. Reversible cubic shear round-trip
     const x32 = Number(nextU64() & 0xffff_ffffn);
     const k32 = Number((nextU64() & 0xffffn) << 16n);
     const shSteps = BigInt(i * 17 + 1);
@@ -669,7 +696,7 @@ export async function auditWasmNucleus(wasmPath, numRandom = 1000) {
       throw new AuditError(`WASM reversible shear round-trip failed at iter ${i}`);
     }
 
-    // 3. SHA-256 parity on variable-length buffers
+    // 4. SHA-256 parity on variable-length buffers
     const msgLen = i % 193;
     const payload = Buffer.alloc(msgLen);
     for (let j = 0; j < msgLen; j++) payload[j] = (i * 31 + j * 17) & 0xff;
@@ -681,7 +708,44 @@ export async function auditWasmNucleus(wasmPath, numRandom = 1000) {
       throw new AuditError(`WASM SHA-256 mismatch at len ${msgLen}: ${wasmHex} != ${refHex}`);
     }
   }
-  return { imports: 0, random_cases_verified: numRandom, status: "PASS", wasm_bytes: bytes.length };
+  // Reject invalid sizes and non-binary bytes before mutating the source.
+  if (exp.vl_wasm_rule90_navigate_u8(0, 1n) !== -1) {
+    throw new AuditError("WASM Rule 90 accepted an empty ring");
+  }
+  if (exp.vl_wasm_rule90_navigate_u8(65537, 1n) !== -1) {
+    throw new AuditError("WASM Rule 90 accepted an oversized ring");
+  }
+  mem.set([1, 2, 0], inPtr);
+  if (exp.vl_wasm_rule90_navigate_u8(3, 1n) !== -2) {
+    throw new AuditError("WASM Rule 90 accepted a non-binary cell");
+  }
+  if (mem[inPtr] !== 1 || mem[inPtr + 1] !== 2 || mem[inPtr + 2] !== 0) {
+    throw new AuditError("WASM Rule 90 mutated an invalid input before refusal");
+  }
+
+  // Exercise the maximum public ring length with one transition.
+  const maxRing = Buffer.alloc(65536);
+  for (let j = 0; j < maxRing.length; j++) maxRing[j] = j & 1;
+  const maxExpected = Buffer.alloc(maxRing.length);
+  for (let j = 0; j < maxRing.length; j++) {
+    maxExpected[j] = maxRing[(j + maxRing.length - 1) % maxRing.length]
+      ^ maxRing[(j + 1) % maxRing.length];
+  }
+  mem.set(maxRing, inPtr);
+  if (exp.vl_wasm_rule90_navigate_u8(65536, 1n) !== 0) {
+    throw new AuditError("WASM Rule 90 rejected the maximum ring length");
+  }
+  if (!Buffer.from(mem.subarray(inPtr, inPtr + 65536)).equals(maxExpected)) {
+    throw new AuditError("WASM Rule 90 maximum-ring mismatch");
+  }
+
+  return {
+    imports: 0,
+    random_cases_verified: numRandom,
+    rule90_cases_verified: numRandom + 1,
+    status: "PASS",
+    wasm_bytes: bytes.length,
+  };
 }
 
 export function runSelftest(vectorsPath = null) {

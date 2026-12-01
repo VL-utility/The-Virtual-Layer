@@ -20,8 +20,12 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-static mut SCRATCH_IN: [u8; 65536] = [0u8; 65536];
+const SCRATCH_CAPACITY: usize = 65536;
+
+static mut SCRATCH_IN: [u8; SCRATCH_CAPACITY] = [0u8; SCRATCH_CAPACITY];
 static mut SCRATCH_OUT: [u8; 64] = [0u8; 64];
+// Separate work memory keeps the existing 64-byte SHA-256 output contract intact.
+static mut SCRATCH_RULE90_TMP: [u8; SCRATCH_CAPACITY] = [0u8; SCRATCH_CAPACITY];
 
 #[no_mangle]
 pub extern "C" fn vl_wasm_scratch_in_ptr() -> *mut u8 {
@@ -31,6 +35,87 @@ pub extern "C" fn vl_wasm_scratch_in_ptr() -> *mut u8 {
 #[no_mangle]
 pub extern "C" fn vl_wasm_scratch_out_ptr() -> *mut u8 {
     core::ptr::addr_of_mut!(SCRATCH_OUT) as *mut u8
+}
+
+/// Navigate periodic-ring Rule 90 in place over the first `n_cells` bytes of
+/// `SCRATCH_IN`, using `SCRATCH_RULE90_TMP` as the alternate work vector.
+///
+/// The initial and final state occupy the same scratch-in region. Every cell
+/// must be exactly 0 or 1. The kernel uses the characteristic-two identity
+/// `(S + S^-1)^(2^k) = S^(2^k) + S^(-2^k)` and therefore performs
+/// `O(popcount(steps) * n_cells)` XOR operations.
+///
+/// Return codes:
+/// - `0`: success;
+/// - `-1`: empty or oversized ring;
+/// - `-2`: input contains a byte other than 0 or 1.
+///
+/// # Safety
+///
+/// The function is intended for single-threaded WebAssembly linear-memory
+/// execution. The host must not access either scratch region concurrently.
+#[no_mangle]
+pub extern "C" fn vl_wasm_rule90_navigate_u8(n_cells: u32, steps: u64) -> i32 {
+    let n = n_cells as usize;
+    if n == 0 || n > SCRATCH_CAPACITY {
+        return -1;
+    }
+
+    unsafe {
+        let input = core::ptr::addr_of_mut!(SCRATCH_IN).cast::<u8>();
+        let temporary = core::ptr::addr_of_mut!(SCRATCH_RULE90_TMP).cast::<u8>();
+
+        // Validate the complete input before mutating it.
+        let mut index = 0usize;
+        while index < n {
+            if *input.add(index) > 1 {
+                return -2;
+            }
+            index += 1;
+        }
+
+        let mut current_is_input = true;
+        let mut remaining = steps;
+        let mut shift = 1usize % n;
+
+        while remaining != 0 {
+            if (remaining & 1) != 0 {
+                let (source, destination) = if current_is_input {
+                    (input as *const u8, temporary)
+                } else {
+                    (temporary as *const u8, input)
+                };
+
+                let mut cell = 0usize;
+                while cell < n {
+                    let left = if cell >= shift {
+                        cell - shift
+                    } else {
+                        cell + n - shift
+                    };
+                    let right = if cell + shift < n {
+                        cell + shift
+                    } else {
+                        cell + shift - n
+                    };
+                    *destination.add(cell) = *source.add(left) ^ *source.add(right);
+                    cell += 1;
+                }
+                current_is_input = !current_is_input;
+            }
+
+            remaining >>= 1;
+            if remaining != 0 {
+                shift = (shift * 2) % n;
+            }
+        }
+
+        // The public contract always returns the result in SCRATCH_IN.
+        if !current_is_input {
+            core::ptr::copy_nonoverlapping(temporary, input, n);
+        }
+    }
+    0
 }
 
 #[no_mangle]
@@ -197,4 +282,77 @@ fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
     h[5] = h[5].wrapping_add(f);
     h[6] = h[6].wrapping_add(g);
     h[7] = h[7].wrapping_add(hh);
+}
+
+
+#[cfg(test)]
+mod rule90_wasm_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::vec::Vec;
+
+    static SCRATCH_LOCK: Mutex<()> = Mutex::new(());
+
+    fn stepwise(cells: &[u8], steps: usize) -> Vec<u8> {
+        let mut current = cells.to_vec();
+        for _ in 0..steps {
+            let n = current.len();
+            let mut next = vec![0u8; n];
+            for index in 0..n {
+                next[index] = current[(index + n - 1) % n]
+                    ^ current[(index + 1) % n];
+            }
+            current = next;
+        }
+        current
+    }
+
+    #[test]
+    fn periodic_rule90_matches_stepwise_reference_and_preserves_old_sha_buffer() {
+        let _guard = SCRATCH_LOCK.lock().unwrap();
+        let cases: &[(&[u8], usize)] = &[
+            (&[1], 0),
+            (&[1], 1),
+            (&[1, 0], 1),
+            (&[1, 0, 0, 0, 0], 1),
+            (&[0, 0, 1, 0, 0], 7),
+            (&[1, 0, 1, 1, 0, 0, 1, 0], 31),
+            (&[1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0], 127),
+        ];
+        for &(initial, steps) in cases {
+            unsafe {
+                let input = core::ptr::addr_of_mut!(SCRATCH_IN).cast::<u8>();
+                core::ptr::copy_nonoverlapping(initial.as_ptr(), input, initial.len());
+            }
+            assert_eq!(
+                vl_wasm_rule90_navigate_u8(initial.len() as u32, steps as u64),
+                0
+            );
+            let actual = unsafe {
+                let input = core::ptr::addr_of!(SCRATCH_IN).cast::<u8>();
+                core::slice::from_raw_parts(input, initial.len()).to_vec()
+            };
+            assert_eq!(actual, stepwise(initial, steps));
+        }
+
+    }
+
+    #[test]
+    fn periodic_rule90_rejects_invalid_inputs_without_mutation() {
+        let _guard = SCRATCH_LOCK.lock().unwrap();
+        assert_eq!(vl_wasm_rule90_navigate_u8(0, 1), -1);
+        assert_eq!(vl_wasm_rule90_navigate_u8(65537, 1), -1);
+
+        unsafe {
+            let input = core::ptr::addr_of_mut!(SCRATCH_IN).cast::<u8>();
+            *input.add(0) = 1;
+            *input.add(1) = 2;
+        }
+        assert_eq!(vl_wasm_rule90_navigate_u8(2, 1), -2);
+        let actual = unsafe {
+            let input = core::ptr::addr_of!(SCRATCH_IN).cast::<u8>();
+            core::slice::from_raw_parts(input, 2).to_vec()
+        };
+        assert_eq!(actual, [1, 2]);
+    }
 }
