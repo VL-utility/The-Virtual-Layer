@@ -15,7 +15,7 @@ Invariants enforced across all rings:
 ## Workspace Architecture
 
 - `crates/vl-core/` — Zero-dependency Rust native nucleus (`cdylib` + `rlib`, native on both Windows `vl_core.dll` and Linux/WSL2 `libvl_core.so`): FIPS 180-4 SHA-256, Kleene $\mathcal{K}_3$, 128-bit dual-derivation LCG jumps, $O(1)$ reversible cubic shear jumps, AVX2 Four-Russians $\mathbb{F}_2$ bit-matrix powering + symmetric native byte-program executor, FP64-widened AVX2 `vl_rms_norm_f32` & `vl_centered_rms_norm_f32`, OCP `F8_E4M3`+`UE8M0` dequantization, Birkhoff `Sinkhorn-Knopp` (`mHC`), atomic online Flash-Stream merges, `CKN-001` Rule 90 Frobenius navigation, and single-pass $O(N)$ Rho-Orbit Atlas construction.
-- `crates/vl-wasm/` — Import-free `wasm32-unknown-unknown` build (`WebAssembly.Module.imports(mod).length === 0`).
+- `crates/vl-wasm/` — Import-free `wasm32-unknown-unknown` build (`WebAssembly.Module.imports(mod).length === 0`), with 64 KiB in-place periodic-ring Rule 90 Frobenius navigation through `vl_wasm_rule90_navigate_u8`; the original 64-byte SHA-256 output scratch region remains unchanged.
 - `crates/vl-cli/` — Native Rust selftest and symmetric GF(2) crossover benchmark CLI.
 - `python/vl/` — Acyclic zero-mandatory-dependency control plane:
   - `canonical.py`, `triad.py`, `data_ground.py`, `accel.py`
