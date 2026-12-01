@@ -2150,8 +2150,9 @@ class RestoredModelState:
                 pending.extend(page[cursor : cursor + take])
                 cursor += take
                 if len(pending) == chunk_size:
-                    yield bytes(pending)
+                    chunk = bytes(pending)
                     pending.clear()
+                    yield chunk
         if pending:
             yield bytes(pending)
 
