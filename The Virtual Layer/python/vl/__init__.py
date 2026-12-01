@@ -7,8 +7,10 @@ from vl.accel import BRIDGE, NativeCoreBridge
 from vl.observer_refinement import (
     ObserverRefinementCertificate,
     ObserverRefinementError,
+    PersistedObserverRefinementRef,
     certify_observer_refinement,
     observer_refinement_certificate_from_signatures,
+    restore_observer_refinement_certificate,
 )
 from vl.action_refinement import (
     ActionPolicyProblem,
@@ -384,8 +386,10 @@ __all__ = [
     "verify_symplectic_receipt",
     "ObserverRefinementCertificate",
     "ObserverRefinementError",
+    "PersistedObserverRefinementRef",
     "certify_observer_refinement",
     "observer_refinement_certificate_from_signatures",
+    "restore_observer_refinement_certificate",
     "ActionPolicyProblem",
     "ActionRefinementError",
     "ActionRefinementResult",
