@@ -243,6 +243,75 @@ def test_causal_model_state_v2_cas_lineage_and_corruption_refusal(tmp_path: Path
         journal.restore(dg1)
 
 
+def test_causal_model_state_range_reads_and_streaming_never_materialize_full_tensor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import vl.perception as perception_module
+    from vl.authority import PAGE_SIZE_BYTES
+
+    page_space = DiskPageSpace(tmp_path / "large-causal-pages", max_cache_pages=0)
+    model = ModelGroundContract(
+        model_id="test/large-causal-state",
+        revision="pinned-large-state",
+        architecture={"model_type": "causal-state-fixture"},
+        tensor_descriptors={},
+    )
+    journal = CausalModelStateJournal(page_space)
+    raw = bytes((index * 37 + 11) & 0xFF for index in range(PAGE_SIZE_BYTES * 128 + 173))
+    tensor = ModelStateTensorRef.from_bytes(
+        "layer0.recurrent.large", "U8", (len(raw),), raw, page_space
+    )
+    snapshot = ModelStateSnapshotV2(
+        model_ground_digest=model.ground_digest,
+        sequence_id="large-range-seq",
+        state_kind="recurrent",
+        position=0,
+        input_prefix_digest=sha256_hex(b"large-state-genesis"),
+        realizer_id="vl.causal.range-test.v1",
+        tensors=(tensor,),
+        parent_snapshot_digest=None,
+        runtime_cursor={"position": 0, "fixture": "bounded-page-read"},
+    )
+    snapshot_digest = journal.put_snapshot(snapshot, expected_head_digest=None)
+    restored = journal.restore(snapshot_digest)
+
+    # Any regression to the former join-all-pages helper must fail this test.
+    def refuse_full_materialization(*_args, **_kwargs):
+        raise AssertionError("bounded state access attempted full-blob materialization")
+
+    monkeypatch.setattr(perception_module, "_pagespace_get_blob", refuse_full_materialization)
+
+    offset = PAGE_SIZE_BYTES * 47 + 401
+    length = PAGE_SIZE_BYTES * 3 + 17
+    page_space.disk_reads = 0
+    actual = restored.read_tensor_range("layer0.recurrent.large", offset, length)
+    assert actual == raw[offset : offset + length]
+    assert page_space.disk_reads == 4  # only the four intersecting pages were touched
+
+    page_space.disk_reads = 0
+    chunks = list(restored.iter_tensor_chunks("layer0.recurrent.large", chunk_size=8191))
+    assert b"".join(chunks) == raw
+    assert chunks and max(map(len, chunks)) <= 8191
+    assert all(len(chunk) == 8191 for chunk in chunks[:-1])
+    assert page_space.disk_reads == len(tensor.page_digests)
+
+    # Full verification is still available, but now hashes incrementally.
+    page_space.disk_reads = 0
+    assert restored.verify_tensor("layer0.recurrent.large") == tensor.content_sha256
+    assert page_space.disk_reads == len(tensor.page_digests)
+
+
+def test_causal_model_state_page_manifest_rejects_missing_or_extra_pages() -> None:
+    from dataclasses import replace
+    from vl.authority import PageSpace
+
+    tensor = ModelStateTensorRef.from_bytes("empty", "U8", (0,), b"", PageSpace())
+    with pytest.raises(ModelStateRefusedError, match="page manifest"):
+        replace(tensor, page_digests=())
+    with pytest.raises(ModelStateRefusedError, match="page manifest"):
+        replace(tensor, page_digests=tensor.page_digests * 2)
+
+
 def test_lean_grounded_fiber_factorization_and_action_sufficiency() -> None:
     states = list(range(8))
     # Factorable: f(s) = s % 2 factors through q(s) = s % 4

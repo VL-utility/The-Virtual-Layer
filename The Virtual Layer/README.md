@@ -37,6 +37,15 @@ Invariants enforced across all rings:
 - `verifiers/` — Standalone zero-import verifiers (`audit.py` and `audit.mjs`).
 - `tests/` — Phase 0–8 verification suites.
 
+## Bounded causal model-state access
+
+Restored causal tensors are backed by immutable 4 KiB pages. Range reads fetch
+only the pages intersecting the requested range; chunk iteration streams
+bounded buffers; full-tensor SHA-256 verification runs incrementally. A range
+read verifies the content-addressed pages it touches, while full-tensor digest
+verification remains an explicit operation. See
+[bounded causal model-state access](docs/BOUNDED_CAUSAL_STATE_ACCESS.md).
+
 ## Build, CLI Workbench & Verification Commands
 
 ```bash

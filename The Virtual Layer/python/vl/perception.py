@@ -47,12 +47,84 @@ def _pagespace_put_blob(page_space: PageSpace, raw: bytes) -> tuple[str, ...]:
     )
 
 
+def _validated_blob_page_digests(digests: Sequence[str], byte_length: int) -> tuple[str, ...]:
+    """Validate the page manifest without reading or joining its payload."""
+    if type(byte_length) is not int or byte_length < 0:
+        raise ModelStateRefusedError("Blob byte_length must be a non-negative integer.")
+    refs = tuple(digests)
+    expected_pages = max(1, (byte_length + PAGE_SIZE_BYTES - 1) // PAGE_SIZE_BYTES)
+    if len(refs) != expected_pages:
+        raise ModelStateRefusedError(
+            f"CAS page manifest has {len(refs)} pages; expected {expected_pages} for {byte_length} bytes."
+        )
+    if any(
+        type(digest) is not str
+        or len(digest) != 64
+        or any(char not in "0123456789abcdef" for char in digest)
+        for digest in refs
+    ):
+        raise ModelStateRefusedError("CAS page manifest contains an invalid page digest.")
+    return refs
+
+
+def _pagespace_iter_blob(page_space: PageSpace, digests: Sequence[str], byte_length: int) -> Iterator[bytes]:
+    """Yield a blob one verified M1 page at a time, never assembling the full blob."""
+    refs = _validated_blob_page_digests(digests, byte_length)
+    remaining = byte_length
+    for index, page_digest in enumerate(refs):
+        page = page_space.get_page(page_digest)
+        expected_length = min(PAGE_SIZE_BYTES, remaining) if remaining else 0
+        if len(page) != expected_length:
+            raise ModelStateRefusedError(
+                f"CAS page {index} has length {len(page)}; expected {expected_length}."
+            )
+        if expected_length:
+            yield page
+        remaining -= expected_length
+    if remaining != 0:
+        raise ModelStateRefusedError("CAS page stream ended before the declared blob length.")
+
+
 def _pagespace_get_blob(page_space: PageSpace, digests: Sequence[str], byte_length: int) -> bytes:
-    if byte_length == 0:
-        if digests:
-            _ = page_space.get_page(digests[0])
+    """Compatibility helper for callers explicitly requiring full materialization."""
+    return b"".join(_pagespace_iter_blob(page_space, digests, byte_length))
+
+
+def _pagespace_read_blob_range(
+    page_space: PageSpace,
+    digests: Sequence[str],
+    byte_length: int,
+    offset: int,
+    length: int,
+) -> bytes:
+    """Read only the M1 pages intersecting a validated byte range."""
+    refs = _validated_blob_page_digests(digests, byte_length)
+    if type(offset) is not int or type(length) is not int or offset < 0 or length < 0:
+        raise ModelStateRefusedError("CAS range offset and length must be non-negative integers.")
+    if offset > byte_length or length > byte_length - offset:
+        raise ModelStateRefusedError("CAS range exceeds the declared blob length.")
+    if length == 0:
         return b""
-    return b"".join(page_space.get_page(d) for d in digests)[:byte_length]
+
+    first_page = offset // PAGE_SIZE_BYTES
+    last_page = (offset + length - 1) // PAGE_SIZE_BYTES
+    result = bytearray()
+    for page_index in range(first_page, last_page + 1):
+        page = page_space.get_page(refs[page_index])
+        page_start = page_index * PAGE_SIZE_BYTES
+        expected_length = min(PAGE_SIZE_BYTES, byte_length - page_start)
+        if len(page) != expected_length:
+            raise ModelStateRefusedError(
+                f"CAS page {page_index} has length {len(page)}; expected {expected_length}."
+            )
+        local_start = max(0, offset - page_start)
+        local_end = min(expected_length, offset + length - page_start)
+        if local_end > local_start:
+            result.extend(page[local_start:local_end])
+
+    if len(result) != length:
+        raise ModelStateRefusedError("CAS range reconstruction returned an incomplete byte sequence.")
+    return bytes(result)
 
 _VALID_SCOPES: frozenset[str] = frozenset(
     {"COMPLETE", "PARTIAL_CAPTURE", "OBSERVED_RANGE", "VERIFIED_RANGE", "SYNTHETIC"}
@@ -1847,6 +1919,24 @@ class ModelStateTensorRef:
             raise ModelStateRefusedError(
                 f"State tensor {self.name!r} dtype/shape byte length mismatch: expected {total_bits // 8}, got {self.byte_length}."
             )
+        if (
+            type(self.content_sha256) is not str
+            or len(self.content_sha256) != 64
+            or any(char not in "0123456789abcdef" for char in self.content_sha256)
+        ):
+            raise ModelStateRefusedError("State tensor content_sha256 must be a lowercase SHA-256 digest.")
+        if not isinstance(self.page_digests, (tuple, list)):
+            raise ModelStateRefusedError("State tensor page manifest must be a sequence.")
+        page_digests = tuple(self.page_digests)
+        expected_pages = max(1, (self.byte_length + PAGE_SIZE_BYTES - 1) // PAGE_SIZE_BYTES)
+        if len(page_digests) != expected_pages or any(
+            type(digest) is not str
+            or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)
+            for digest in page_digests
+        ):
+            raise ModelStateRefusedError("State tensor page manifest is malformed or has the wrong page count.")
+        object.__setattr__(self, "page_digests", page_digests)
 
     @classmethod
     def from_bytes(
@@ -2010,9 +2100,14 @@ class RestoredModelState:
         self.tensors: dict[str, ModelStateTensorRef] = {t.name: t for t in snapshot.tensors}
 
     def verify_tensor(self, name: str) -> str:
+        """Verify the entire tensor digest while retaining only one page at a time."""
         ref = self.tensors[name]
-        raw = _pagespace_get_blob(self._page_space, ref.page_digests, ref.byte_length)
-        if len(raw) != ref.byte_length or sha256_hex(raw) != ref.content_sha256:
+        digest = hashlib.sha256()
+        total = 0
+        for page in _pagespace_iter_blob(self._page_space, ref.page_digests, ref.byte_length):
+            digest.update(page)
+            total += len(page)
+        if total != ref.byte_length or digest.hexdigest() != ref.content_sha256:
             raise ModelStateRefusedError(f"CAS page integrity failure on state tensor {name!r}.")
         return ref.content_sha256
 
@@ -2033,22 +2128,32 @@ class RestoredModelState:
                 f"Bounded state read must satisfy 0 <= length <= {MAX_WINDOW} and offset >= 0."
             )
         ref = self.tensors[name]
-        if offset + length > ref.byte_length:
+        if offset > ref.byte_length or length > ref.byte_length - offset:
             raise ModelStateRefusedError(f"Range [{offset}, {offset + length}) exceeds tensor {name!r} length.")
-        raw = _pagespace_get_blob(self._page_space, ref.page_digests, ref.byte_length)
-        if sha256_hex(raw) != ref.content_sha256:
-            raise ModelStateRefusedError(f"CAS corruption detected while reading tensor {name!r}.")
-        return raw[offset : offset + length]
+        # PageSpace validates each selected page's content address on load.
+        # Full-tensor digest validation is an explicit streaming operation via
+        # verify_tensor/verify_all; a bounded read must not read unrelated pages.
+        return _pagespace_read_blob_range(
+            self._page_space, ref.page_digests, ref.byte_length, offset, length
+        )
 
     def iter_tensor_chunks(self, name: str, *, chunk_size: int = MAX_WINDOW) -> Iterator[bytes]:
+        """Stream chunks with bounded working memory, verifying the pages as read."""
         if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1 or chunk_size > MAX_WINDOW:
             raise ModelStateRefusedError(f"chunk_size must lie in [1, {MAX_WINDOW}].")
         ref = self.tensors[name]
-        raw = _pagespace_get_blob(self._page_space, ref.page_digests, ref.byte_length)
-        if sha256_hex(raw) != ref.content_sha256:
-            raise ModelStateRefusedError(f"CAS corruption detected while streaming tensor {name!r}.")
-        for off in range(0, ref.byte_length, chunk_size):
-            yield raw[off : off + chunk_size]
+        pending = bytearray()
+        for page in _pagespace_iter_blob(self._page_space, ref.page_digests, ref.byte_length):
+            cursor = 0
+            while cursor < len(page):
+                take = min(chunk_size - len(pending), len(page) - cursor)
+                pending.extend(page[cursor : cursor + take])
+                cursor += take
+                if len(pending) == chunk_size:
+                    yield bytes(pending)
+                    pending.clear()
+        if pending:
+            yield bytes(pending)
 
 
 class CausalModelStateJournal:
