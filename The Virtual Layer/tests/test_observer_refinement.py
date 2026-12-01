@@ -101,8 +101,8 @@ def test_certificate_detects_tampered_signature_rows():
         (coarse,),
         (coarse, fine),
     )
-    forged = replace(
-        certificate,
-        coarse_signatures=((0,), (0,), (0,)),
-    )
-    assert not forged.verify()
+    with pytest.raises(ObserverRefinementError, match="observed factor pairs"):
+        replace(
+            certificate,
+            coarse_signatures=((0,), (0,), (0,)),
+        )
