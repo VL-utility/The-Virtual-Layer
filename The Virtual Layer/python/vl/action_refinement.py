@@ -13,6 +13,10 @@ from enum import StrEnum
 from fractions import Fraction
 from types import MappingProxyType
 from typing import Any, Callable, Hashable, Mapping, Protocol, Sequence
+from vl.observer_refinement import (
+    ObserverRefinementCertificate,
+    observer_refinement_certificate_from_signatures,
+)
 
 
 class ActionRefinementError(ValueError):
@@ -145,6 +149,7 @@ class ActionRefinementResult:
     steps: tuple[RefinementStep, ...]
     nodes_explored: int
     search_complete: bool
+    refinement_certificate: ObserverRefinementCertificate | None
 
     @property
     def success(self) -> bool:
@@ -307,7 +312,33 @@ def optimize_action_refinement(
     )
 
     baseline = _synthesize_from_readings(problem, initial, initial_readings)
+
+    # Keep index projection separate: old observer coordinates always occupy
+    # the prefix of the refined signature, and readings were cached above.
+    def make_refinement_certificate(
+        sensors: Sequence[ActionSensor],
+        reading_columns: Sequence[Sequence[Hashable]],
+    ) -> ObserverRefinementCertificate | None:
+        if not problem.states:
+            return None
+        coarse_rows = tuple(
+            tuple(column[state_index] for column in initial_readings)
+            for state_index in range(len(problem.states))
+        )
+        refined_rows = tuple(
+            tuple(column[state_index] for column in reading_columns)
+            for state_index in range(len(problem.states))
+        )
+        return observer_refinement_certificate_from_signatures(
+            problem.states,
+            initial_names,
+            tuple(sensor.name for sensor in sensors),
+            coarse_rows,
+            refined_rows,
+        )
+
     if baseline.success:
+        certificate = make_refinement_certificate(initial, initial_readings)
         return ActionRefinementResult(
             ActionRefinementStatus.OPTIMAL,
             baseline,
@@ -317,6 +348,7 @@ def optimize_action_refinement(
             (),
             1,
             True,
+            certificate,
         )
 
     state_index = {state: index for index, state in enumerate(problem.states)}
@@ -401,6 +433,10 @@ def optimize_action_refinement(
             if not exhausted
             else ActionRefinementStatus.FEASIBLE_UNPROVEN
         )
+        selected_readings = initial_readings + tuple(
+            candidate_readings[index] for index in ordered
+        )
+        certificate = make_refinement_certificate(selected_sensors, selected_readings)
         return ActionRefinementResult(
             status,
             synthesis,
@@ -410,9 +446,11 @@ def optimize_action_refinement(
             steps,
             nodes_explored,
             not exhausted,
+            certificate,
         )
 
     status = ActionRefinementStatus.UNKNOWN if exhausted else ActionRefinementStatus.INFEASIBLE
+    certificate = make_refinement_certificate(initial, initial_readings)
     return ActionRefinementResult(
         status,
         baseline,
@@ -422,6 +460,7 @@ def optimize_action_refinement(
         (),
         nodes_explored,
         not exhausted,
+        certificate,
     )
 
 

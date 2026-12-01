@@ -43,6 +43,14 @@ contain a sensor in the branch set. Memoization removes duplicate selected
 sensor sets. A branch-and-bound cost ceiling retains only candidates that can
 still beat the best known solution.
 
+Each `ActionRefinementResult` includes a finite
+`refinement_certificate` from the initial sensor observer to the selected
+sensor observer. It is built from readings cached during the search, so
+certificate creation does not re-run measurement functions. It is available
+for feasible, unproven, infeasible, and unknown results whenever the source
+state set is non-empty. For an empty source set the optional certificate is
+`None`.
+
 The objective is exact and deterministic:
 
 1. minimize total additional sensor cost as a Fraction;

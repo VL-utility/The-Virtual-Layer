@@ -6,6 +6,7 @@ from vl.action_refinement import CallableSensor
 from vl.observer_refinement import (
     ObserverRefinementError,
     certify_observer_refinement,
+    observer_refinement_certificate_from_signatures,
 )
 
 
@@ -105,4 +106,28 @@ def test_certificate_detects_tampered_signature_rows():
         replace(
             certificate,
             coarse_signatures=((0,), (0,), (0,)),
+        )
+
+
+
+def test_signature_factory_builds_certificate_from_cached_sensor_rows():
+    certificate = observer_refinement_certificate_from_signatures(
+        state_ids=("a", "b", "c"),
+        coarse_sensor_names=("parity",),
+        refined_sensor_names=("parity", "exact"),
+        coarse_signatures=((0,), (1,), (0,)),
+        refined_signatures=((0, "a"), (1, "b"), (0, "c")),
+    )
+    assert certificate.verify()
+    assert certificate.factor_map[(1, "b")] == (1,)
+
+
+def test_signature_factory_rejects_rows_that_do_not_factor():
+    with pytest.raises(ObserverRefinementError, match="coarse signature does not match"):
+        observer_refinement_certificate_from_signatures(
+            state_ids=("a", "b"),
+            coarse_sensor_names=("parity",),
+            refined_sensor_names=("parity", "exact"),
+            coarse_signatures=((0,), (0,)),
+            refined_signatures=((0, "a"), (1, "b")),
         )

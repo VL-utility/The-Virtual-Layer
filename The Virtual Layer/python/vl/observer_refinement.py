@@ -102,6 +102,15 @@ class ObserverRefinementCertificate:
         if factor_pairs != tuple(expected_pairs):
             raise ObserverRefinementError("observed factor pairs differ from the signature rows")
 
+        positions = {name: index for index, name in enumerate(refined_names)}
+        coarse_positions = tuple(positions[name] for name in coarse_names)
+        for fine, coarse in zip(refined_rows, coarse_rows, strict=True):
+            projected = tuple(fine[index] for index in coarse_positions)
+            if projected != coarse:
+                raise ObserverRefinementError(
+                    "coarse signature does not match refined projection"
+                )
+
         object.__setattr__(self, "state_ids", state_ids)
         object.__setattr__(self, "coarse_sensor_names", coarse_names)
         object.__setattr__(self, "refined_sensor_names", refined_names)
@@ -157,6 +166,52 @@ class ObserverRefinementCertificate:
         except (ObserverRefinementError, TypeError, ValueError):
             return False
         return replayed == self and self.verify()
+
+
+def observer_refinement_certificate_from_signatures(
+    state_ids: Sequence[Hashable],
+    coarse_sensor_names: Sequence[str],
+    refined_sensor_names: Sequence[str],
+    coarse_signatures: Sequence[Sequence[Hashable]],
+    refined_signatures: Sequence[Sequence[Hashable]],
+) -> ObserverRefinementCertificate:
+    """Build a finite factor certificate from already-captured signature rows.
+
+    This low-level factory does not evaluate or authenticate sensors. It is
+    intended for callers that already hold source-linked, ordered signature
+    rows and need to avoid re-measuring them.
+    """
+    ids = tuple(state_ids)
+    coarse_names = tuple(coarse_sensor_names)
+    refined_names = tuple(refined_sensor_names)
+    coarse_rows = tuple(tuple(row) for row in coarse_signatures)
+    refined_rows = tuple(tuple(row) for row in refined_signatures)
+
+    if not set(coarse_names) <= set(refined_names):
+        raise ObserverRefinementError("refined observer omits one or more coarse sensors")
+
+    expected_pairs: list[
+        tuple[tuple[Hashable, ...], tuple[Hashable, ...]]
+    ] = []
+    seen: dict[tuple[Hashable, ...], tuple[Hashable, ...]] = {}
+    for fine, coarse in zip(refined_rows, coarse_rows, strict=True):
+        prior = seen.get(fine)
+        if prior is not None and prior != coarse:
+            raise ObserverRefinementError(
+                "one refined signature maps to multiple coarse signatures"
+            )
+        if fine not in seen:
+            seen[fine] = coarse
+            expected_pairs.append((fine, coarse))
+
+    return ObserverRefinementCertificate(
+        state_ids=ids,
+        coarse_sensor_names=coarse_names,
+        refined_sensor_names=refined_names,
+        coarse_signatures=coarse_rows,
+        refined_signatures=refined_rows,
+        observed_factor_pairs=tuple(expected_pairs),
+    )
 
 
 def _sensor_name(sensor: RefinementSensor) -> str:
@@ -280,4 +335,5 @@ __all__ = [
     "ObserverRefinementError",
     "RefinementSensor",
     "certify_observer_refinement",
+    "observer_refinement_certificate_from_signatures",
 ]
