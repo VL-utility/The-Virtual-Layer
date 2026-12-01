@@ -40,6 +40,25 @@ side-effect free.
 State identifiers must be unique and hashable. If source-state objects are
 not unique under equality, the caller may provide unique external state IDs.
 
+## Durable content identity
+
+A certificate whose state identifiers and sensor readings belong to the
+canonical JSON value domain has a stable domain-separated
+`content_digest`. Unsupported hashable Python objects remain valid for
+in-memory verification, but are refused for persistence rather than being
+serialized using unstable `repr` values.
+
+`certificate.persist(page_space)` writes canonical certificate bytes through
+`DiskPageSpace.put_pack_blob`, using its atomic, SHA-256-addressed pack store.
+The returned `PersistedObserverRefinementRef` binds the certificate digest,
+raw blob digest, exact byte length, and logical 4 KiB page count.
+
+`restore_observer_refinement_certificate(page_space, reference)` fetches the
+blob by content address, verifies its SHA-256 and length, parses strict JSON,
+reconstructs the typed certificate, checks its domain-separated digest, and
+revalidates the finite factorization. The same reference can be used with a
+new `DiskPageSpace` instance after process restart.
+
 ## Evidence boundary
 
 The certificate is exact for the captured finite state set and exact sensor

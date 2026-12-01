@@ -39,6 +39,10 @@ Invariants enforced across all rings:
 
 ## Finite observer-refinement certificates
 
+Finite observer-refinement certificates also have a canonical digest and can
+be persisted and restored through the existing content-addressed `DiskPageSpace`
+pack store after process restart.
+
 The `vl.observer_refinement` module records and replays finite evidence that
 a refined sensor signature factors through the prior observer signature.
 It requires the existing coarse sensor instances to remain unchanged, records

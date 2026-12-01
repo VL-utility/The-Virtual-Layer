@@ -131,3 +131,62 @@ def test_signature_factory_rejects_rows_that_do_not_factor():
             coarse_signatures=((0,), (0,)),
             refined_signatures=((0, "a"), (1, "b")),
         )
+
+
+
+def test_certificate_persists_and_restores_across_diskpagespace_reopen(tmp_path):
+    from vl.store import DiskPageSpace
+    from vl.observer_refinement import restore_observer_refinement_certificate
+
+    coarse = CallableSensor("parity", lambda state: state % 2)
+    exact = CallableSensor("exact", lambda state: state)
+    certificate = certify_observer_refinement(
+        (0, 1, 2, 3),
+        (coarse,),
+        (coarse, exact),
+        state_ids=("s0", "s1", "s2", "s3"),
+    )
+    first_store = DiskPageSpace(tmp_path / "observer-certificates", max_cache_pages=0)
+    reference = certificate.persist(first_store)
+    assert reference.certificate_digest == certificate.content_digest
+    assert reference.logical_page_count == (reference.byte_length + 4095) // 4096
+
+    reopened_store = DiskPageSpace(tmp_path / "observer-certificates", max_cache_pages=0)
+    restored = restore_observer_refinement_certificate(reopened_store, reference)
+    assert restored == certificate
+    assert restored.content_digest == certificate.content_digest
+    assert restored.verify()
+
+
+def test_certificate_persisted_reference_rejects_wrong_blob_digest(tmp_path):
+    from dataclasses import replace
+    from vl.store import DiskPageSpace
+    from vl.observer_refinement import ObserverRefinementError, restore_observer_refinement_certificate
+
+    coarse = CallableSensor("coarse", lambda state: state % 2)
+    certificate = certify_observer_refinement((0, 1), (coarse,), (coarse,))
+    store = DiskPageSpace(tmp_path / "observer-certificates-tamper", max_cache_pages=0)
+    reference = certificate.persist(store)
+    forged = replace(reference, blob_sha256="0" * 64)
+    with pytest.raises(ObserverRefinementError, match="missing or corrupted"):
+        restore_observer_refinement_certificate(store, forged)
+
+
+def test_certificate_content_digest_refuses_noncanonical_hashable_payloads():
+    class OpaqueReading:
+        def __hash__(self):
+            return 7
+
+        def __eq__(self, other):
+            return isinstance(other, OpaqueReading)
+
+    opaque = OpaqueReading()
+    certificate = observer_refinement_certificate_from_signatures(
+        state_ids=("state",),
+        coarse_sensor_names=("opaque",),
+        refined_sensor_names=("opaque",),
+        coarse_signatures=((opaque,),),
+        refined_signatures=((opaque,),),
+    )
+    with pytest.raises(ObserverRefinementError, match="canonical JSON-compatible"):
+        _ = certificate.content_digest

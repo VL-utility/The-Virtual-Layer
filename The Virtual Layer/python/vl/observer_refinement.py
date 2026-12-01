@@ -16,6 +16,9 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Hashable, Mapping, Protocol, Sequence
 
+from vl.canonical import CanonicalError, canonical_bytes, domain_digest, parse_strict_json, sha256_hex
+
+
 
 class ObserverRefinementError(ValueError):
     """Raised when a finite observer-refinement contract is malformed."""
@@ -26,6 +29,76 @@ class RefinementSensor(Protocol):
 
     def measure(self, state: Hashable) -> Hashable:
         """Return a hashable sensor reading for one source state."""
+
+
+CERTIFICATE_SCHEMA = "vl.observer-refinement-certificate.v1"
+PERSISTED_CERTIFICATE_REF_SCHEMA = "vl.observer-refinement-certificate-ref.v1"
+
+
+def _tupleize_json(value: Any) -> Any:
+    """Restore canonical JSON arrays as immutable tuple-valued signature data."""
+    if isinstance(value, list):
+        return tuple(_tupleize_json(item) for item in value)
+    if isinstance(value, dict):
+        raise ObserverRefinementError(
+            "persisted sensor signatures may contain only scalar and tuple values"
+        )
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedObserverRefinementRef:
+    """Content-addressed reference to a durable pack-blob certificate."""
+
+    certificate_digest: str
+    blob_sha256: str
+    byte_length: int
+    logical_page_count: int
+
+    SCHEMA = PERSISTED_CERTIFICATE_REF_SCHEMA
+
+    def __post_init__(self) -> None:
+        for value, label in (
+            (self.certificate_digest, "certificate_digest"),
+            (self.blob_sha256, "blob_sha256"),
+        ):
+            if (
+                type(value) is not str
+                or len(value) != 64
+                or any(char not in "0123456789abcdef" for char in value)
+            ):
+                raise ObserverRefinementError(f"{label} must be a lowercase SHA-256 digest")
+        if type(self.byte_length) is not int or self.byte_length < 1:
+            raise ObserverRefinementError("byte_length must be a positive integer")
+        expected_pages = (self.byte_length + 4095) // 4096
+        if type(self.logical_page_count) is not int or self.logical_page_count != expected_pages:
+            raise ObserverRefinementError("logical_page_count differs from the stored blob length")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.SCHEMA,
+            "certificate_digest": self.certificate_digest,
+            "blob_sha256": self.blob_sha256,
+            "byte_length": self.byte_length,
+            "logical_page_count": self.logical_page_count,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "PersistedObserverRefinementRef":
+        expected = {
+            "schema", "certificate_digest", "blob_sha256",
+            "byte_length", "logical_page_count",
+        }
+        if not isinstance(payload, Mapping) or set(payload) != expected:
+            raise ObserverRefinementError("persisted certificate reference fields are invalid")
+        if payload["schema"] != cls.SCHEMA:
+            raise ObserverRefinementError("unsupported persisted certificate reference schema")
+        return cls(
+            certificate_digest=payload["certificate_digest"],
+            blob_sha256=payload["blob_sha256"],
+            byte_length=payload["byte_length"],
+            logical_page_count=payload["logical_page_count"],
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +194,97 @@ class ObserverRefinementCertificate:
     @property
     def state_count(self) -> int:
         return len(self.state_ids)
+
+    def to_payload(self) -> dict[str, Any]:
+        """Return the canonical-schema payload for this finite certificate."""
+        return {
+            "schema": CERTIFICATE_SCHEMA,
+            "state_ids": self.state_ids,
+            "coarse_sensor_names": self.coarse_sensor_names,
+            "refined_sensor_names": self.refined_sensor_names,
+            "coarse_signatures": self.coarse_signatures,
+            "refined_signatures": self.refined_signatures,
+            "observed_factor_pairs": self.observed_factor_pairs,
+        }
+
+    @property
+    def content_digest(self) -> str:
+        """Domain-separated identity, requiring canonical JSON-compatible state IDs/readings."""
+        try:
+            return domain_digest(CERTIFICATE_SCHEMA, self.to_payload())
+        except (CanonicalError, TypeError, ValueError) as error:
+            raise ObserverRefinementError(
+                "certificate identity requires canonical JSON-compatible state IDs and sensor readings"
+            ) from error
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, Any]) -> "ObserverRefinementCertificate":
+        expected = {
+            "schema", "state_ids", "coarse_sensor_names", "refined_sensor_names",
+            "coarse_signatures", "refined_signatures", "observed_factor_pairs",
+        }
+        if not isinstance(payload, Mapping) or set(payload) != expected:
+            raise ObserverRefinementError("certificate payload fields are invalid")
+        if payload["schema"] != CERTIFICATE_SCHEMA:
+            raise ObserverRefinementError("unsupported observer-refinement certificate schema")
+        try:
+            state_ids = tuple(_tupleize_json(item) for item in payload["state_ids"])
+            coarse_rows = tuple(
+                tuple(_tupleize_json(item) for item in row)
+                for row in payload["coarse_signatures"]
+            )
+            refined_rows = tuple(
+                tuple(_tupleize_json(item) for item in row)
+                for row in payload["refined_signatures"]
+            )
+            factor_pairs = tuple(
+                (
+                    tuple(_tupleize_json(item) for item in fine),
+                    tuple(_tupleize_json(item) for item in coarse),
+                )
+                for fine, coarse in payload["observed_factor_pairs"]
+            )
+        except (TypeError, ValueError) as error:
+            raise ObserverRefinementError("certificate payload sequences are malformed") from error
+        return cls(
+            state_ids=state_ids,
+            coarse_sensor_names=tuple(payload["coarse_sensor_names"]),
+            refined_sensor_names=tuple(payload["refined_sensor_names"]),
+            coarse_signatures=coarse_rows,
+            refined_signatures=refined_rows,
+            observed_factor_pairs=factor_pairs,
+        )
+
+    def persist(self, page_space: Any) -> PersistedObserverRefinementRef:
+        """Atomically persist canonical bytes in DiskPageSpace's content-addressed pack store."""
+        put_pack_blob = getattr(page_space, "put_pack_blob", None)
+        if not callable(put_pack_blob):
+            raise ObserverRefinementError("page_space must provide put_pack_blob(bytes)")
+        payload = self.to_payload()
+        certificate_digest = self.content_digest
+        envelope = {
+            "schema": PERSISTED_CERTIFICATE_REF_SCHEMA,
+            "certificate_digest": certificate_digest,
+            "certificate": payload,
+        }
+        try:
+            raw = canonical_bytes(envelope)
+        except (CanonicalError, TypeError, ValueError) as error:
+            raise ObserverRefinementError(
+                "certificate cannot be persisted because its state IDs or readings are not canonical JSON values"
+            ) from error
+        try:
+            blob_sha256, logical_page_count = put_pack_blob(raw)
+        except Exception as error:
+            raise ObserverRefinementError("page_space refused the certificate blob") from error
+        if blob_sha256 != sha256_hex(raw):
+            raise ObserverRefinementError("page_space returned an inconsistent blob digest")
+        return PersistedObserverRefinementRef(
+            certificate_digest=certificate_digest,
+            blob_sha256=blob_sha256,
+            byte_length=len(raw),
+            logical_page_count=logical_page_count,
+        )
 
     @property
     def factor_map(self) -> Mapping[tuple[Hashable, ...], tuple[Hashable, ...]]:
@@ -330,10 +494,48 @@ def certify_observer_refinement(
     return certificate
 
 
+def restore_observer_refinement_certificate(
+    page_space: Any,
+    reference: PersistedObserverRefinementRef | Mapping[str, Any],
+) -> ObserverRefinementCertificate:
+    """Restore and verify a persisted finite certificate after process restart."""
+    ref = (
+        reference
+        if isinstance(reference, PersistedObserverRefinementRef)
+        else PersistedObserverRefinementRef.from_dict(reference)
+    )
+    get_pack_blob = getattr(page_space, "get_pack_blob", None)
+    if not callable(get_pack_blob):
+        raise ObserverRefinementError("page_space must provide get_pack_blob(blob_sha256, expected_len=...)")
+    try:
+        raw = get_pack_blob(ref.blob_sha256, expected_len=ref.byte_length)
+    except Exception as error:
+        raise ObserverRefinementError("persisted certificate blob is missing or corrupted") from error
+    if type(raw) is not bytes or sha256_hex(raw) != ref.blob_sha256:
+        raise ObserverRefinementError("persisted certificate blob digest mismatch")
+    try:
+        envelope = parse_strict_json(raw)
+    except CanonicalError as error:
+        raise ObserverRefinementError("persisted certificate blob is not strict JSON") from error
+    if (
+        not isinstance(envelope, Mapping)
+        or set(envelope) != {"schema", "certificate_digest", "certificate"}
+        or envelope["schema"] != PERSISTED_CERTIFICATE_REF_SCHEMA
+        or envelope["certificate_digest"] != ref.certificate_digest
+    ):
+        raise ObserverRefinementError("persisted certificate envelope does not match its reference")
+    certificate = ObserverRefinementCertificate.from_payload(envelope["certificate"])
+    if certificate.content_digest != ref.certificate_digest or not certificate.verify():
+        raise ObserverRefinementError("restored certificate digest or factorization verification failed")
+    return certificate
+
+
 __all__ = [
     "ObserverRefinementCertificate",
     "ObserverRefinementError",
+    "PersistedObserverRefinementRef",
     "RefinementSensor",
     "certify_observer_refinement",
     "observer_refinement_certificate_from_signatures",
+    "restore_observer_refinement_certificate",
 ]
