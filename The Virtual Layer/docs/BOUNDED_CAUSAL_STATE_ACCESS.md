@@ -24,8 +24,8 @@ manifest binds both the page digest sequence and whole-tensor digest.
 
 ## Manifest invariants
 
-For a tensor of (n) bytes and page size (P=4096), the page manifest must
-contain exactly (max(1, lceil n/P ceil)) lowercase SHA-256 page digests.
+For a tensor of n bytes and page size 4,096 bytes, the page manifest must
+contain exactly max(1, ceil(n / 4096)) lowercase SHA-256 page digests.
 The extra single empty page is the existing canonical encoding for an empty
 tensor. Every loaded page must have exactly the length implied by its position
 and the declared tensor size.
