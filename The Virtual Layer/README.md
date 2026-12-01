@@ -35,7 +35,7 @@ Invariants enforced across all rings:
   - `intelligence/` — Local & live single-file/multi-shard HTTP `Range:` `BF16`/`F16`/`F32` Safetensors readers (`HttpSafetensorsRangeMemory`, `ShardedSafetensorsRangeMemory` backed by on-disk `DiskPageSpace` with row-sliced embeddings and 0-byte cross-restart replay), `StreamingTransformerEngine` (real multi-layer KV-cached dense generation + sparse Top-$k$ MoE active-expert streaming + rational `vl.precision-enclosure.v1` INT8-fast $\to$ FP32 escalation + deferred-KV certified early exit), `LocalModelVIAgent`, `Qwen3`/`Qwen3-MoE`/`Llama`/`Qwen2`/`GLM4`/`DeepSeek-V4.1`/`GLM-5.3` realizers, `SHAPE-007/009/010` hybrid & adaptive 3D simplex laws, zero-training `compile_fsm_to_neural` + bit-exact `widen_block_dyadic` / `insert_identity_depth`, M1 `LoRAMorphism`, and `HostedModelSubagent`.
   - `cuda/` — Optional `nvcc` CUDA 12.4 GPU kernels (`vl_cuda_kernels.cu`: 4-stream concurrent arena pool, 2D/1D grid-stride tiled SGEMM, FP64-accumulated parallel RMSNorm, arbitrary-$D$ causal Online Flash-Stream Monoid, AND VRAM-resident FP32 & per-row symmetric INT8 weight handles with SM 8.9 warp-reduced GEMV + FP32 FMA tiled linear kernels).
 - `verifiers/` — Standalone zero-import verifiers (`audit.py` and `audit.mjs`).
-- `tests/` — Phase 0–8 verification suites.
+- `tests/` — Phase 0–9 verification suites.
 
 ## Bounded causal model-state access
 
@@ -77,7 +77,7 @@ PYTHONPATH="python:." python -m vl route --json '{"kind":"auto","payload":{"cell
 PYTHONPATH="python:." python -m vl infer --repo HuggingFaceTB/SmolLM2-135M-Instruct --prompt "The capital of France is" --max-new-tokens 10
 PYTHONPATH="python:." python -m vl infer-moe --repo Qwen/Qwen3-30B-A3B --prompt "The Virtual Layer" --layers 2
 
-# 4. Run complete Phases 0-8 verification suite (zero warnings)
+# 4. Run complete Phases 0-9 verification suite (zero warnings)
 python -W error::RuntimeWarning -W error::SyntaxWarning -m pytest -v
 
 # 5. (Linux / WSL2) Run C11 RV32IM lifter & QEMU i386 Multiboot bare-metal tests
