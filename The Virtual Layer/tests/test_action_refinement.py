@@ -151,5 +151,14 @@ def test_policy_synthesis_returns_a_minimal_conflict_witness():
     assert synthesis.fiber_count == 1
     assert len(synthesis.conflicts) == 1
     conflict = synthesis.conflicts[0]
-    assert set(conflict.states) == set(problem.states)
+    assert conflict.states
+    assert set(conflict.states) <= set(problem.states)
     assert conflict.valid_action_intersection == frozenset()
+
+    # The returned witness is inclusion-minimal, not necessarily the whole fiber.
+    for removed in conflict.states:
+        reduced = tuple(state for state in conflict.states if state != removed)
+        common = set(problem.actions)
+        for state in reduced:
+            common.intersection_update(problem.valid_actions[state])
+        assert common
