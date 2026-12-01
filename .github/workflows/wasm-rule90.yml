@@ -1,0 +1,48 @@
+name: WASM Rule 90 Conformance
+
+on:
+  push:
+    paths:
+      - "The Virtual Layer/crates/vl-wasm/**"
+      - "The Virtual Layer/verifiers/audit.mjs"
+      - "The Virtual Layer/tests/test_phase0_core.py"
+      - "The Virtual Layer/README.md"
+      - ".github/workflows/wasm-rule90.yml"
+  pull_request:
+    paths:
+      - "The Virtual Layer/crates/vl-wasm/**"
+      - "The Virtual Layer/verifiers/audit.mjs"
+      - "The Virtual Layer/tests/test_phase0_core.py"
+      - "The Virtual Layer/README.md"
+      - ".github/workflows/wasm-rule90.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wasm-rule90:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run host-side vl-wasm crate tests
+        run: cargo test --release --manifest-path "The Virtual Layer/Cargo.toml" -p vl-wasm
+
+      - name: Build import-free WebAssembly module
+        run: cargo build --release --target wasm32-unknown-unknown --manifest-path "The Virtual Layer/Cargo.toml" -p vl-wasm
+
+      - name: Verify zero imports and 1,001 Rule 90 parity cases
+        run: node "The Virtual Layer/verifiers/audit.mjs" --verify-wasm "The Virtual Layer/target/wasm32-unknown-unknown/release/vl_wasm.wasm"
