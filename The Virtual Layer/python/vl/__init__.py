@@ -4,6 +4,18 @@ and Receiver-Governed Computational Runtime."""
 from __future__ import annotations
 
 from vl.accel import BRIDGE, NativeCoreBridge
+from vl.action_refinement import (
+    ActionPolicyProblem,
+    ActionRefinementError,
+    ActionRefinementResult,
+    ActionRefinementStatus,
+    CallableSensor,
+    PolicyConflict,
+    PolicySynthesis,
+    RefinementStep,
+    optimize_action_refinement,
+    synthesize_action_policy,
+)
 from vl.authority import (
     AuthorityRefusedError,
     CasQuantumRegister,
@@ -364,6 +376,16 @@ __all__ = [
     "verify_signal8_exhaustive",
     "verify_signed_vi_claim",
     "verify_symplectic_receipt",
+    "ActionPolicyProblem",
+    "ActionRefinementError",
+    "ActionRefinementResult",
+    "ActionRefinementStatus",
+    "CallableSensor",
+    "PolicyConflict",
+    "PolicySynthesis",
+    "RefinementStep",
+    "optimize_action_refinement",
+    "synthesize_action_policy",
     "ActiveStreamObserver",
     "ActiveStreamStep",
     "AttentionPlan",

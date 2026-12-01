@@ -35,7 +35,18 @@ Invariants enforced across all rings:
   - `intelligence/` — Local & live single-file/multi-shard HTTP `Range:` `BF16`/`F16`/`F32` Safetensors readers (`HttpSafetensorsRangeMemory`, `ShardedSafetensorsRangeMemory` backed by on-disk `DiskPageSpace` with row-sliced embeddings and 0-byte cross-restart replay), `StreamingTransformerEngine` (real multi-layer KV-cached dense generation + sparse Top-$k$ MoE active-expert streaming + rational `vl.precision-enclosure.v1` INT8-fast $\to$ FP32 escalation + deferred-KV certified early exit), `LocalModelVIAgent`, `Qwen3`/`Qwen3-MoE`/`Llama`/`Qwen2`/`GLM4`/`DeepSeek-V4.1`/`GLM-5.3` realizers, `SHAPE-007/009/010` hybrid & adaptive 3D simplex laws, zero-training `compile_fsm_to_neural` + bit-exact `widen_block_dyadic` / `insert_identity_depth`, M1 `LoRAMorphism`, and `HostedModelSubagent`.
   - `cuda/` — Optional `nvcc` CUDA 12.4 GPU kernels (`vl_cuda_kernels.cu`: 4-stream concurrent arena pool, 2D/1D grid-stride tiled SGEMM, FP64-accumulated parallel RMSNorm, arbitrary-$D$ causal Online Flash-Stream Monoid, AND VRAM-resident FP32 & per-row symmetric INT8 weight handles with SM 8.9 warp-reduced GEMV + FP32 FMA tiled linear kernels).
 - `verifiers/` — Standalone zero-import verifiers (`audit.py` and `audit.mjs`).
-- `tests/` — Phase 0–9 verification suites.
+- `tests/` — Phase 0–9 verification suites, including exact action-observer refinement.
+
+## Cost-optimal finite action-observer refinement
+
+The `vl.action_refinement` module provides an exact, bounded search for a
+minimum-cost subset of candidate sensors that makes every observed state fiber
+admit a common safe action. It branches on inclusion-minimal action-conflict
+cores instead of enumerating every sensor subset blindly. Costs use exact
+rational arithmetic. If the node budget is exhausted, the result is
+`UNKNOWN` or `FEASIBLE_UNPROVEN`; optimality and infeasibility are claimed
+only after complete search. See
+[exact action-observer refinement](docs/EXACT_ACTION_REFINEMENT.md).
 
 ## Bounded causal model-state access
 
