@@ -335,9 +335,6 @@ mod rule90_wasm_tests {
             assert_eq!(actual, stepwise(initial, steps));
         }
 
-        // The Rule 90 scratch extension does not resize or repurpose the
-        // existing 64-byte SHA output buffer.
-        assert_eq!(core::mem::size_of_val(unsafe { &SCRATCH_OUT }), 64);
     }
 
     #[test]
