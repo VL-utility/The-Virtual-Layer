@@ -398,3 +398,4 @@ def test_wasm_zero_imports_and_1000_random_parity() -> None:
     assert report["status"] == "PASS"
     assert report["imports"] == 0
     assert report["random_cases_verified"] == 1000
+    assert report["rule90_cases_verified"] == 1001
