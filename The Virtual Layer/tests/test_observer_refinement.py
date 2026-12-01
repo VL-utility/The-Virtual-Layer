@@ -153,6 +153,10 @@ def test_certificate_persists_and_restores_across_diskpagespace_reopen(tmp_path)
 
     reopened_store = DiskPageSpace(tmp_path / "observer-certificates", max_cache_pages=0)
     restored = restore_observer_refinement_certificate(reopened_store, reference)
+    restored_from_record = restore_observer_refinement_certificate(
+        reopened_store, reference.to_dict()
+    )
+    assert restored_from_record == certificate
     assert restored == certificate
     assert restored.content_digest == certificate.content_digest
     assert restored.verify()
