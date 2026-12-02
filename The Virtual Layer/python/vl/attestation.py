@@ -393,18 +393,25 @@ def verify_transport_execution_attestation(
     if not ed25519_verify(issuer_pk, a_sig_msg, str(a["signature_hex"])):
         raise TransportAttestationError("Invalid local observer Ed25519 signature.")
 
-    c = _exact_keys(
-        a["peer_claim"],
-        {
+    if a["peer_claim"].get("schema") == CLAIM_SCHEMA:
+        c_expected = {
             "schema", "peer_id", "public_key_hex", "request_id", "nonce", "hop_index",
             "stage_id", "input_digest", "output_digest", "parent_capsule_digest",
             "result_capsule_digest", "path_receipt_digest", "tls_server_cert_sha256",
             "sequence", "issued_at_epoch_ms", "claim_digest", "signature_hex", "signature_scheme",
-        },
-        "peer claim",
-    )
-    if c["schema"] != CLAIM_SCHEMA or c["signature_scheme"] != "ed25519-rfc8032":
-        raise TransportAttestationError("Unsupported peer execution claim schema or signature scheme.")
+        }
+    elif a["peer_claim"].get("schema") == REMOTE_HOP_CLAIM_SCHEMA:
+        c_expected = {
+            "schema", "peer_id", "public_key_hex", "request_id", "nonce", "hop_index",
+            "hop_id", "stage_id", "input_digest", "output_digest", "parent_capsule_digest",
+            "result_capsule_digest", "path_receipt_digest", "tls_server_cert_sha256",
+            "sequence", "issued_at_epoch_ms", "hop_receipt", "claim_digest", "signature_hex", "signature_scheme",
+        }
+    else:
+        raise TransportAttestationError("Unsupported peer execution claim schema.")
+    c = _exact_keys(a["peer_claim"], c_expected, "peer claim")
+    if c["signature_scheme"] != "ed25519-rfc8032":
+        raise TransportAttestationError("Unsupported peer execution signature scheme.")
     peer_id = _text(c["peer_id"], "peer_id")
     peer_policy = trusted_peers.get(peer_id)
     if not isinstance(peer_policy, Mapping):
@@ -418,21 +425,39 @@ def verify_transport_execution_attestation(
     _positive_int(c["issued_at_epoch_ms"], "peer issued_at_epoch_ms")
     if type(c["hop_index"]) is not int or c["hop_index"] < 0:
         raise TransportAttestationError("peer hop_index must be a non-negative integer.")
-    for name in ("input_digest", "output_digest", "result_capsule_digest", "path_receipt_digest", "tls_server_cert_sha256"):
+    for name in ("input_digest", "output_digest", "path_receipt_digest", "tls_server_cert_sha256"):
         _digest(c[name], f"peer.{name}")
     _digest(c["parent_capsule_digest"], "peer.parent_capsule_digest", nullable=True)
+    _digest(
+        c["result_capsule_digest"],
+        "peer.result_capsule_digest",
+        nullable=(c["schema"] == REMOTE_HOP_CLAIM_SCHEMA),
+    )
     _text(c["stage_id"], "peer.stage_id")
+    if c["schema"] == REMOTE_HOP_CLAIM_SCHEMA:
+        hop_receipt_digest = verify_remote_hop_receipt(c["hop_receipt"])
+        if hop_receipt_digest != c["path_receipt_digest"]:
+            raise TransportAttestationError("Peer hop receipt digest does not match claim path_receipt_digest.")
+        for field in ("request_id", "nonce", "hop_index", "hop_id", "stage_id", "input_digest", "output_digest"):
+            if c["hop_receipt"][field] != c[field]:
+                raise TransportAttestationError(f"Peer hop receipt {field} does not match signed claim.")
     if expected_path_receipt_digest is not None and c["path_receipt_digest"] != _digest(
         expected_path_receipt_digest, "expected_path_receipt_digest"
     ):
         raise TransportAttestationError("Peer claim path receipt does not match expected path receipt.")
     c_body = {k: v for k, v in c.items() if k not in ("claim_digest", "signature_hex", "signature_scheme")}
-    c_digest = domain_digest(CLAIM_SCHEMA, c_body)
+    c_schema = str(c["schema"])
+    c_digest = domain_digest(c_schema, c_body)
     if c["claim_digest"] != c_digest:
         raise TransportAttestationError("Peer execution claim digest mismatch.")
     if _HEX128.fullmatch(str(c["signature_hex"])) is None:
         raise TransportAttestationError("Malformed peer Ed25519 signature.")
-    c_sig_msg = canonical_bytes({"claim_digest": c_digest, "domain": "vl.transport-execution-claim.sig.v1"})
+    c_domain = (
+        "vl.transport-execution-claim.v2.sig.v1"
+        if c_schema == REMOTE_HOP_CLAIM_SCHEMA
+        else "vl.transport-execution-claim.sig.v1"
+    )
+    c_sig_msg = canonical_bytes({"claim_digest": c_digest, "domain": c_domain})
     if not ed25519_verify(peer_pk, c_sig_msg, str(c["signature_hex"])):
         raise TransportAttestationError("Invalid peer execution Ed25519 signature.")
 
@@ -498,6 +523,10 @@ def verify_transport_execution_attestation(
         "input_digest": c["input_digest"],
         "output_digest": c["output_digest"],
         "path_receipt_digest": c["path_receipt_digest"],
+        "hop_id": c.get("hop_id"),
+        "hop_receipt": dict(c["hop_receipt"]) if c["schema"] == REMOTE_HOP_CLAIM_SCHEMA else None,
+        "parent_capsule_digest": c["parent_capsule_digest"],
+        "result_capsule_digest": c["result_capsule_digest"],
         "status": "PASS",
     }
 
