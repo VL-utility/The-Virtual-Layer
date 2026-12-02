@@ -65,6 +65,8 @@ class PinnedHttpResponse:
     tls_cipher: str | None = None
     alpn_protocol: str | None = None
     tls_hostname_verified: bool = False
+    authorization_header_sent: bool = False
+    client_certificate_configured: bool | None = None
 
     def get_all_headers(self, name: str) -> list[str]:
         low = name.lower()
@@ -433,6 +435,11 @@ def pinned_http_request(
             tls_cipher=tls_cipher,
             alpn_protocol=alpn_protocol,
             tls_hostname_verified=tls_hostname_verified,
+            authorization_header_sent=any(k.lower() == "authorization" for k in req_hdrs),
+            client_certificate_configured=(
+                None if ssl_context is not None
+                else client_certfile is not None
+            ),
         )
     finally:
         conn.close()
