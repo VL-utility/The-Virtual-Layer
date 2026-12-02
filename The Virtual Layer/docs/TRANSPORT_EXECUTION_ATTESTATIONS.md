@@ -15,7 +15,7 @@ The peer claim is not proof that the local client connected to that peer. The lo
 
 - Trust policy is a separate verifier input with schema `vl.transport-trust-policy.v1`; it is not embedded in or signed by the attestation.
 - A self-supplied public key never establishes identity. Reporter and peer keys must match verifier-configured trust anchors.
-- Successful remote execution requires HTTPS, a verified TLS hostname/certificate context, matching TLS certificate pins, a configured allowed hostname, a valid pinned IP, a 2xx response, valid Ed25519 signatures, and matching request ID/nonce.
+- Successful remote execution requires HTTPS, a verified TLS hostname/certificate context, matching TLS certificate pins, a configured allowed hostname and port and TCP port, a valid pinned IP, a 2xx response, valid Ed25519 signatures, and matching request ID/nonce.
 - Authorization-header presence means only that the client sent such a header. It is not proof that an application authorization policy accepted it. The token itself is never serialized.
 - Client-certificate configuration is recorded as true/false/unknown. It does not independently prove that the server requested or accepted mTLS.
 - Missing peer claim, malformed evidence, non-2xx response, HTTP, unverified TLS, wrong identity, mismatched capsule/path digests, stale claims, or failed signature causes refusal. Refusals do not generate successful output or a successful attestation.
