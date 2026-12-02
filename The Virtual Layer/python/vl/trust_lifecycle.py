@@ -750,7 +750,8 @@ class TransportTrustRegistryStore:
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT e.document FROM registry_heads h "
+                "SELECT h.version,h.digest,e.version,e.digest,e.document "
+                "FROM registry_heads h "
                 "JOIN registry_entries e ON e.registry_id=h.registry_id AND e.version=h.version "
                 "WHERE h.registry_id=?",
                 (rid,),
@@ -759,14 +760,21 @@ class TransportTrustRegistryStore:
             conn.close()
         if row is None:
             raise TransportTrustLifecycleError("Trust registry has no installed version.")
-        registry = parse_strict_json(bytes(row[0]))
-        return verify_signed_trust_registry(
+        head_version, head_digest, entry_version, entry_digest, document = row
+        if int(head_version) != int(entry_version) or str(head_digest) != str(entry_digest):
+            raise TransportTrustLifecycleError("Trust registry durable head does not match its immutable entry.")
+        registry = parse_strict_json(bytes(document))
+        verified = verify_signed_trust_registry(
             registry,
             trusted_authority_id=trusted_authority_id,
             trusted_authority_public_key_hex=trusted_authority_public_key_hex,
             expected_registry_id=rid,
+            expected_version=int(head_version),
             now_epoch_ms=now_epoch_ms,
         )
+        if verified["registry_digest"] != str(head_digest):
+            raise TransportTrustLifecycleError("Trust registry durable head digest does not match the signed document.")
+        return verified
 
 
 def trusted_execution_peers_from_registry(
