@@ -205,6 +205,8 @@ class VLDaemonRuntime:
             "platform": sys.platform,
             "status": "OK",
             "structural_memory": self.memory.stats(),
+            "transport_identity": self.transport_identity.public_identity(),
+            "transport_tls_cert_sha256": self.transport_tls_cert_sha256,
             "uptime_seconds": round(time.time() - self.started_at, 3),
             "vi_substrate": self.vi.stats(),
             "wasm_built": wasm_path.is_file(),
@@ -212,6 +214,19 @@ class VLDaemonRuntime:
 
     def route_task(self, request: Mapping[str, Any]) -> dict[str, Any]:
         return self.router.route(request).to_dict()
+
+    def set_transport_tls_certificate_pin(self, certificate_sha256: str | None) -> None:
+        """Bind the local peer identity to the TLS certificate configured by its HTTP server."""
+        if certificate_sha256 is not None:
+            if type(certificate_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", certificate_sha256) is None:
+                raise ValueError("transport TLS certificate pin must be lowercase SHA-256 hex.")
+        self.transport_tls_cert_sha256 = certificate_sha256
+
+    def rotate_transport_identity(self) -> dict[str, Any]:
+        """Rotate the persisted peer signing key; callers must update remote trust policy out of band."""
+        rotated = self.transport_identity.rotate_key()
+        self.path_fabric.trusted_reporters[self.transport_identity.peer_id] = self.transport_identity.public_key_hex
+        return rotated
 
     def put_page_b64(self, data_b64: str) -> dict[str, Any]:
         raw = base64.b64decode(data_b64.encode("ascii"), validate=True)
@@ -683,8 +698,15 @@ class VLDaemonRuntime:
             raise VLRouterError(f"Unsupported HTTP external mount kind {kind!r} (use procedural, http, or bytes).")
         return self.external_bus.mount(mount, replace=bool(payload.get("replace", True)))
 
-    def execute_path_compute(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def execute_path_compute(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        transport_is_tls: bool = False,
+    ) -> dict[str, Any]:
         if "hops" in payload:
+            if "attestation_challenge" in payload:
+                raise AuthorityRefusedError("A remote-hop attestation challenge cannot wrap a nested path pipeline.")
             raw_hops = payload["hops"]
             if not isinstance(raw_hops, list):
                 raise VLRouterError("execute_path_compute 'hops' must be a list.")
@@ -699,6 +721,61 @@ class VLDaemonRuntime:
                 initial_input=payload.get("initial_input"),
             )
         if "stage" in payload:
+            challenge: Mapping[str, Any] | None = None
+            if "attestation_challenge" in payload:
+                challenge_raw = payload["attestation_challenge"]
+                expected_challenge_keys = {
+                    "schema", "request_id", "nonce", "hop_index", "hop_id", "stage_id",
+                    "stage_digest", "input_digest", "parent_capsule_digest", "result_capsule_digest",
+                }
+                if not isinstance(challenge_raw, Mapping) or set(challenge_raw.keys()) != expected_challenge_keys:
+                    raise AuthorityRefusedError("Malformed remote path execution challenge.")
+                challenge = challenge_raw
+                if transport_is_tls is not True:
+                    raise AuthorityRefusedError("Remote execution claims are issued only over an observed HTTPS server session.")
+                if self.transport_tls_cert_sha256 is None:
+                    raise AuthorityRefusedError("Daemon has no configured TLS certificate pin for remote execution claims.")
+                if challenge["schema"] != "vl.remote-path-execution-challenge.v1":
+                    raise AuthorityRefusedError("Unsupported remote execution challenge schema.")
+                stage = payload["stage"]
+                if not isinstance(stage, Mapping):
+                    raise VLRouterError("execute_path_compute 'stage' must be an object.")
+                incoming = payload.get("incoming_payload")
+                if incoming is not None and not isinstance(incoming, Mapping):
+                    raise VLRouterError("execute_path_compute 'incoming_payload' must be an object or null.")
+                hop_id = str(payload.get("hop_id", "daemon.hop"))
+                stage_id = str(stage.get("stage_id", stage.get("op", ""))).strip()
+                stage_digest = domain_digest("vl.path-stage.v1", dict(stage))
+                input_digest = domain_digest(
+                    "vl.path-payload.v1", dict(incoming) if incoming is not None else {}
+                )
+                expected = {
+                    "hop_id": hop_id,
+                    "stage_id": stage_id,
+                    "stage_digest": stage_digest,
+                    "input_digest": input_digest,
+                }
+                for field, expected_value in expected.items():
+                    if challenge[field] != expected_value:
+                        raise AuthorityRefusedError(f"Remote execution challenge {field} mismatch.")
+                if type(challenge["hop_index"]) is not int or challenge["hop_index"] < 0:
+                    raise AuthorityRefusedError("Remote execution challenge hop_index must be non-negative.")
+                if type(challenge["request_id"]) is not str or not challenge["request_id"].strip():
+                    raise AuthorityRefusedError("Remote execution challenge request_id is malformed.")
+                if type(challenge["nonce"]) is not str or re.fullmatch(r"[0-9a-f]{64}", challenge["nonce"]) is None:
+                    raise AuthorityRefusedError("Remote execution challenge nonce is malformed.")
+                for field in ("parent_capsule_digest", "result_capsule_digest"):
+                    val = challenge[field]
+                    if val is not None and (
+                        type(val) is not str or re.fullmatch(r"[0-9a-f]{64}", val) is None
+                    ):
+                        raise AuthorityRefusedError(f"Remote execution challenge {field} is malformed.")
+                self.transport_replay_store.consume_peer_challenge(
+                    nonce=str(challenge["nonce"]),
+                    request_id=str(challenge["request_id"]),
+                    peer_id=self.transport_identity.peer_id,
+                )
+
             res = execute_local_path_stage(
                 payload["stage"],
                 external_bus=self.external_bus,
@@ -706,6 +783,45 @@ class VLDaemonRuntime:
                 hop_id=str(payload.get("hop_id", "daemon.hop")),
             )
             res["output_digest"] = domain_digest("vl.path-payload.v1", res["output"])
+            if challenge is not None:
+                stage = payload["stage"]
+                stage_id = str(challenge["stage_id"])
+                input_digest = str(challenge["input_digest"])
+                output_digest = str(res["output_digest"])
+                hop_receipt = build_remote_hop_receipt(
+                    request_id=str(challenge["request_id"]),
+                    nonce=str(challenge["nonce"]),
+                    hop_index=int(challenge["hop_index"]),
+                    hop_id=str(challenge["hop_id"]),
+                    stage_id=stage_id,
+                    stage_digest=str(challenge["stage_digest"]),
+                    input_digest=input_digest,
+                    output_digest=output_digest,
+                    op=str(res["op"]),
+                    role=str(res["role"]),
+                    delta_ttl=res.get("delta_ttl"),
+                    external_bytes_scanned=int(res["external_bytes_scanned"]),
+                    emitted_bytes=int(res["emitted_bytes"]),
+                )
+                claim = build_signed_remote_hop_execution_claim(
+                    peer_id=self.transport_identity.peer_id,
+                    keypair=self.transport_identity.keypair,
+                    request_id=str(challenge["request_id"]),
+                    nonce=str(challenge["nonce"]),
+                    hop_index=int(challenge["hop_index"]),
+                    hop_id=str(challenge["hop_id"]),
+                    stage_id=stage_id,
+                    input_digest=input_digest,
+                    output_digest=output_digest,
+                    parent_capsule_digest=challenge["parent_capsule_digest"],
+                    result_capsule_digest=challenge["result_capsule_digest"],
+                    path_receipt_digest=hop_receipt["receipt_digest"],
+                    tls_server_cert_sha256=self.transport_tls_cert_sha256,
+                    sequence=self.transport_identity.next_sequence(),
+                    hop_receipt=hop_receipt,
+                )
+                res["hop_receipt"] = hop_receipt
+                res["execution_claim"] = claim
             return res
         raise VLRouterError("execute_path_compute requires 'hops' or 'stage'.")
 
