@@ -554,8 +554,35 @@ class AttestationReplayStore:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS seen_nonces (nonce TEXT PRIMARY KEY, attestation_digest TEXT NOT NULL)"
             )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS consumed_peer_challenges (nonce TEXT PRIMARY KEY, request_id TEXT NOT NULL, peer_id TEXT NOT NULL)"
+            )
         if not existed and os.name != "nt":
             os.chmod(self.path, 0o600)
+
+    def consume_peer_challenge(self, *, nonce: str, request_id: str, peer_id: str) -> None:
+        """Consume a remote execution challenge before running any requested work."""
+        nonce_dg = _digest(nonce, "challenge nonce")
+        request = _text(request_id, "challenge request_id")
+        peer = _text(peer_id, "peer_id")
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT INTO consumed_peer_challenges(nonce,request_id,peer_id) VALUES (?,?,?)",
+                (nonce_dg, request, peer),
+            )
+            conn.execute("COMMIT")
+        except sqlite3.IntegrityError as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise TransportAttestationError("Remote execution challenge replay refused.") from exc
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path, timeout=30.0, isolation_level=None)
