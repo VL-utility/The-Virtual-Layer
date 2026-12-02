@@ -23,6 +23,8 @@ from vl.authority import AuthorityRefusedError
 from vl.canonical import Ed25519Keypair, canonical_bytes, domain_digest, ed25519_verify
 
 CLAIM_SCHEMA = "vl.transport-execution-claim.v1"
+REMOTE_HOP_CLAIM_SCHEMA = "vl.transport-execution-claim.v2"
+REMOTE_HOP_RECEIPT_SCHEMA = "vl.remote-path-hop-receipt.v1"
 ATTESTATION_SCHEMA = "vl.transport-execution-attestation.v1"
 TRANSPORT_SCHEMA = "vl.transport-observation.v1"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -169,6 +171,116 @@ def build_signed_hop_execution_claim(
     }
 
 
+
+def build_remote_hop_receipt(
+    *, request_id: str, nonce: str, hop_index: int, hop_id: str, stage_id: str,
+    stage_digest: str, input_digest: str, output_digest: str, op: str, role: str,
+    delta_ttl: int | None, external_bytes_scanned: int, emitted_bytes: int,
+) -> dict[str, Any]:
+    """Build the canonical peer-local receipt for one executed remote path stage."""
+    if type(hop_index) is not int or hop_index < 0:
+        raise TransportAttestationError("hop_index must be a non-negative integer.")
+    if type(delta_ttl) not in (int, type(None)):
+        raise TransportAttestationError("delta_ttl must be an integer or null.")
+    if type(external_bytes_scanned) is not int or external_bytes_scanned < 0:
+        raise TransportAttestationError("external_bytes_scanned must be a non-negative integer.")
+    if type(emitted_bytes) is not int or emitted_bytes < 0:
+        raise TransportAttestationError("emitted_bytes must be a non-negative integer.")
+    body = {
+        "schema": REMOTE_HOP_RECEIPT_SCHEMA,
+        "request_id": _text(request_id, "request_id"),
+        "nonce": _digest(nonce, "nonce"),
+        "hop_index": hop_index,
+        "hop_id": _text(hop_id, "hop_id"),
+        "stage_id": _text(stage_id, "stage_id"),
+        "stage_digest": _digest(stage_digest, "stage_digest"),
+        "input_digest": _digest(input_digest, "input_digest"),
+        "output_digest": _digest(output_digest, "output_digest"),
+        "op": _text(op, "op"),
+        "role": _text(role, "role"),
+        "delta_ttl": delta_ttl,
+        "external_bytes_scanned": external_bytes_scanned,
+        "emitted_bytes": emitted_bytes,
+    }
+    return {**body, "receipt_digest": domain_digest(REMOTE_HOP_RECEIPT_SCHEMA, body)}
+
+
+def verify_remote_hop_receipt(receipt: Mapping[str, Any]) -> str:
+    """Verify exact schema, types and domain digest for a peer-issued one-hop receipt."""
+    expected = {
+        "schema", "request_id", "nonce", "hop_index", "hop_id", "stage_id",
+        "stage_digest", "input_digest", "output_digest", "op", "role",
+        "delta_ttl", "external_bytes_scanned", "emitted_bytes", "receipt_digest",
+    }
+    rec = _exact_keys(receipt, expected, "remote hop receipt")
+    if rec["schema"] != REMOTE_HOP_RECEIPT_SCHEMA:
+        raise TransportAttestationError("Invalid remote hop receipt schema.")
+    _text(rec["request_id"], "hop_receipt.request_id")
+    _digest(rec["nonce"], "hop_receipt.nonce")
+    if type(rec["hop_index"]) is not int or rec["hop_index"] < 0:
+        raise TransportAttestationError("hop_receipt.hop_index must be non-negative.")
+    for name in ("hop_id", "stage_id", "op", "role"):
+        _text(rec[name], f"hop_receipt.{name}")
+    for name in ("stage_digest", "input_digest", "output_digest"):
+        _digest(rec[name], f"hop_receipt.{name}")
+    if type(rec["delta_ttl"]) not in (int, type(None)):
+        raise TransportAttestationError("hop_receipt.delta_ttl must be integer or null.")
+    for name in ("external_bytes_scanned", "emitted_bytes"):
+        if type(rec[name]) is not int or rec[name] < 0:
+            raise TransportAttestationError(f"hop_receipt.{name} must be non-negative.")
+    body = {k: v for k, v in rec.items() if k != "receipt_digest"}
+    expected_digest = domain_digest(REMOTE_HOP_RECEIPT_SCHEMA, body)
+    if rec["receipt_digest"] != expected_digest:
+        raise TransportAttestationError("Remote hop receipt digest mismatch.")
+    return expected_digest
+
+
+def build_signed_remote_hop_execution_claim(
+    *, peer_id: str, keypair: Ed25519Keypair, request_id: str, nonce: str,
+    hop_index: int, hop_id: str, stage_id: str, input_digest: str, output_digest: str,
+    path_receipt_digest: str, tls_server_cert_sha256: str, sequence: int,
+    hop_receipt: Mapping[str, Any], parent_capsule_digest: str | None = None,
+    result_capsule_digest: str | None = None, issued_at_epoch_ms: int | None = None,
+) -> dict[str, Any]:
+    """Sign a live remote hop claim; capsule links are nullable when the hop is not capsule-backed."""
+    if type(hop_index) is not int or hop_index < 0:
+        raise TransportAttestationError("hop_index must be a non-negative integer.")
+    receipt_digest = verify_remote_hop_receipt(hop_receipt)
+    if receipt_digest != path_receipt_digest:
+        raise TransportAttestationError("path_receipt_digest does not match hop_receipt.")
+    body = {
+        "schema": REMOTE_HOP_CLAIM_SCHEMA,
+        "peer_id": _text(peer_id, "peer_id"),
+        "public_key_hex": keypair.public_key_hex,
+        "request_id": _text(request_id, "request_id"),
+        "nonce": _digest(nonce, "nonce"),
+        "hop_index": hop_index,
+        "hop_id": _text(hop_id, "hop_id"),
+        "stage_id": _text(stage_id, "stage_id"),
+        "input_digest": _digest(input_digest, "input_digest"),
+        "output_digest": _digest(output_digest, "output_digest"),
+        "parent_capsule_digest": _digest(parent_capsule_digest, "parent_capsule_digest", nullable=True),
+        "result_capsule_digest": _digest(result_capsule_digest, "result_capsule_digest", nullable=True),
+        "path_receipt_digest": receipt_digest,
+        "tls_server_cert_sha256": _digest(tls_server_cert_sha256, "tls_server_cert_sha256"),
+        "sequence": _positive_int(sequence, "sequence"),
+        "issued_at_epoch_ms": int(time.time() * 1000) if issued_at_epoch_ms is None else _positive_int(
+            issued_at_epoch_ms, "issued_at_epoch_ms"
+        ),
+        "hop_receipt": dict(hop_receipt),
+    }
+    for field in ("request_id", "nonce", "hop_index", "hop_id", "stage_id", "input_digest", "output_digest"):
+        if hop_receipt.get(field) != body[field]:
+            raise TransportAttestationError(f"hop_receipt.{field} does not match execution claim.")
+    claim_digest = domain_digest(REMOTE_HOP_CLAIM_SCHEMA, body)
+    signature = keypair.sign(
+        canonical_bytes({"claim_digest": claim_digest, "domain": "vl.transport-execution-claim.v2.sig.v1"})
+    )
+    return {
+        **body, "claim_digest": claim_digest, "signature_hex": signature,
+        "signature_scheme": "ed25519-rfc8032",
+    }
+
 def build_signed_transport_execution_attestation(
     *,
     issuer_id: str,
@@ -190,16 +302,23 @@ def build_signed_transport_execution_attestation(
         },
         "transport observation",
     )
-    c = _exact_keys(
-        peer_claim,
-        {
+    if peer_claim.get("schema") == CLAIM_SCHEMA:
+        c_expected = {
             "schema", "peer_id", "public_key_hex", "request_id", "nonce", "hop_index",
             "stage_id", "input_digest", "output_digest", "parent_capsule_digest",
             "result_capsule_digest", "path_receipt_digest", "tls_server_cert_sha256",
             "sequence", "issued_at_epoch_ms", "claim_digest", "signature_hex", "signature_scheme",
-        },
-        "peer claim",
-    )
+        }
+    elif peer_claim.get("schema") == REMOTE_HOP_CLAIM_SCHEMA:
+        c_expected = {
+            "schema", "peer_id", "public_key_hex", "request_id", "nonce", "hop_index",
+            "hop_id", "stage_id", "input_digest", "output_digest", "parent_capsule_digest",
+            "result_capsule_digest", "path_receipt_digest", "tls_server_cert_sha256",
+            "sequence", "issued_at_epoch_ms", "hop_receipt", "claim_digest", "signature_hex", "signature_scheme",
+        }
+    else:
+        raise TransportAttestationError("Unsupported peer execution claim schema.")
+    c = _exact_keys(peer_claim, c_expected, "peer claim")
     body = {
         "schema": ATTESTATION_SCHEMA,
         "issuer_id": _text(issuer_id, "issuer_id"),
