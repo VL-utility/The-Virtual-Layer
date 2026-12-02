@@ -529,7 +529,7 @@ def verify_structural_execution_receipt(
         raise StructuralExecutionError("observation reference has missing or unexpected fields.")
     source_ref = obs.get("source_ref")
     if not isinstance(source_ref, Mapping) or set(source_ref.keys()) != {
-        "schema", "digest", "content_digest", "source_id", "revision",
+        "schema", "digest", "content_digest", "adapter", "source_id", "revision",
         "scope", "locator", "byte_start", "byte_end",
     }:
         raise StructuralExecutionError("observation source reference is malformed.")
