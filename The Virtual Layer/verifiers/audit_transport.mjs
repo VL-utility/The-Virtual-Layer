@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // Standalone cross-language auditor for vl.transport-execution-attestation.v1.
 // Trust anchors are loaded from a separate policy file and are never self-asserted.
-import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
