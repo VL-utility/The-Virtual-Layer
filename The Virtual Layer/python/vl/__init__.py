@@ -140,6 +140,7 @@ from vl.data_ground import (
 )
 from vl.external_bus import (
     PATH_RECEIPT_SCHEMA,
+    ATTESTED_PATH_RECEIPT_SCHEMA,
     ActivePathComputeFabric,
     ExternalBusError,
     ExternalMemoryBus,
@@ -152,6 +153,7 @@ from vl.external_bus import (
     ProceduralExternalSpaceMount,
     execute_local_path_stage,
     verify_path_compute_receipt,
+    verify_attested_path_compute_receipt,
 )
 from vl.fabric import (
     BoundedIntentProjection,
@@ -310,6 +312,7 @@ from vl.attestation_identity import (
 
 __all__ = [
     "ATTESTATION_SCHEMA",
+    "ATTESTED_PATH_RECEIPT_SCHEMA",
     "AmbiguousBranchError",
     "AmbiguousGuardError",
     "AmbiguousObservationError",
@@ -537,6 +540,7 @@ __all__ = [
     "ProceduralExternalSpaceMount",
     "execute_local_path_stage",
     "verify_path_compute_receipt",
+    "verify_attested_path_compute_receipt",
     "PureVirtualLayerEngine",
     "run_pure_vl_multi_substrate_showcase",
     "ActionPolicyProblem",
