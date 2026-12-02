@@ -24,7 +24,7 @@ STRUCTURAL_EXECUTION_INPUT_SCHEMA = "vl.structural-execution-input.v1"
 STRUCTURAL_OBSERVER_EVIDENCE_SCHEMA = "vl.structural-observer-evidence.v1"
 STRUCTURAL_OUTCOME_SCHEMA = "vl.structural-execution-outcome.v1"
 
-_HEX64_RE = re.compile(r"[0-9a-f]{64}\\Z")
+_HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
 _VALID_ROUTES = frozenset({"WARMUP", "ROUTINE", "INSPECT", "NOVEL"})
 _VALID_STATUSES = frozenset({"COMPLETED", "REFUSED", "UNRESOLVED"})
 
@@ -326,7 +326,6 @@ def _path_receipt_evidence(
         "receipt": deepcopy(dict(path_receipt)),
         "input_payload": deepcopy(dict(expected_input)),
         "output": deepcopy(dict(path_output)),
-        "verification": verification,
         "result_capsule_digest": result_capsule.capsule_digest,
     }
 
@@ -560,11 +559,24 @@ def verify_structural_execution_receipt(
         if capsule_ref.get("schema") != CAPSULE_SCHEMA or path_ref.get("schema") != PATH_RECEIPT_SCHEMA:
             raise StructuralExecutionError("Capsule or path schema mismatch.")
         capsule_artifact = verify_key_state_capsule(capsule_ref.get("artifact", {}))
-        if capsule_ref.get("digest") != capsule_artifact.capsule_digest:
-            raise StructuralExecutionError("input capsule digest does not match its embedded artifact.")
+        if set(capsule_ref.keys()) != {"schema", "digest", "parent_digest", "substrate", "artifact", "source_anchor"}:
+            raise StructuralExecutionError("input capsule reference has missing or unexpected fields.")
+        if (
+            capsule_ref.get("digest") != capsule_artifact.capsule_digest
+            or capsule_ref.get("parent_digest") != capsule_artifact.parent_capsule_digest
+            or capsule_ref.get("substrate") != capsule_artifact.substrate
+        ):
+            raise StructuralExecutionError("input capsule reference does not match its embedded artifact.")
         source_content_digest = obs["source_ref"]["content_digest"]
-        if not any(anchor.sha256 == source_content_digest for anchor in capsule_artifact.external_anchors):
+        matching_anchors = [
+            anchor for anchor in capsule_artifact.external_anchors
+            if anchor.sha256 == source_content_digest
+        ]
+        if not matching_anchors:
             raise StructuralExecutionError("input capsule does not anchor the committed observation source.")
+        source_anchor = capsule_ref.get("source_anchor")
+        if source_anchor not in [anchor.to_dict() for anchor in matching_anchors]:
+            raise StructuralExecutionError("capsule source-anchor reference does not bind the observed source.")
 
         if not isinstance(path_ref.get("receipt"), Mapping):
             raise StructuralExecutionError("path receipt artifact is missing.")
