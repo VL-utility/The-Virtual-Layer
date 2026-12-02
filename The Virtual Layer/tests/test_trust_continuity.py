@@ -21,6 +21,7 @@ from vl.trust_continuity import (
     TrustContinuityMembership,
     TrustContinuityProposal,
     TrustPrepareCertificate,
+    TrustPrepareVote,
     verify_trust_continuity_proof,
 )
 from vl.trust_lifecycle import (
@@ -392,9 +393,6 @@ def test_independent_authority_prepare_and_commit_survive_real_process_exit(tmp_
     )
     registry = _registry(1, None, peers=[_peer(8)])
     proposal = _proposal(membership, registry)
-    membership_path = tmp_path / "membership.json"
-    membership_path.write_text(json.dumps(membership.snapshot(), sort_keys=True), encoding="utf-8")
-
     child = r"""
 import json, sys
 from pathlib import Path
@@ -435,14 +433,9 @@ sys.stdout.write(json.dumps(result, sort_keys=True))
         )
         return json.loads(completed.stdout)
 
-    votes = tuple(TrustContinuityCoordinator.__module__ and [
-        # Round-tripping through the public schema ensures child output is
-        # treated as untrusted serialized protocol data.
-        __import__("vl.trust_continuity", fromlist=["TrustPrepareVote"]).TrustPrepareVote.from_snapshot(
-            invoke(member, "prepare")
-        )
-        for member in MEMBERS
-    ])
+    # Round-tripping through the public schema ensures child output is
+    # treated as untrusted serialized protocol data.
+    votes = tuple(TrustPrepareVote.from_snapshot(invoke(member, "prepare")) for member in MEMBERS)
     certificate = TrustPrepareCertificate(membership.digest, proposal.digest, votes)
     _ = [invoke(member, "commit", certificate.snapshot()) for member in MEMBERS]
 
