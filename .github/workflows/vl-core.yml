@@ -1,0 +1,38 @@
+name: vl-core Native CI
+
+on:
+  push:
+    paths:
+      - "The Virtual Layer/crates/vl-core/**"
+      - "The Virtual Layer/Cargo.toml"
+      - ".github/workflows/vl-core.yml"
+  pull_request:
+    paths:
+      - "The Virtual Layer/crates/vl-core/**"
+      - "The Virtual Layer/Cargo.toml"
+      - ".github/workflows/vl-core.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: vl-core tests and shared-library build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run vl-core unit and conformance tests
+        run: cargo test --release --manifest-path "The Virtual Layer/Cargo.toml" -p vl-core
+
+      - name: Build vl-core rlib and C-ABI shared library
+        run: cargo build --release --manifest-path "The Virtual Layer/Cargo.toml" -p vl-core
