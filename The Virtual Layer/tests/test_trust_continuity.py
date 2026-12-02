@@ -368,5 +368,5 @@ def test_authority_journal_detects_hash_chain_tampering(tmp_path: Path):
         connection.commit()
 
     assert authority.verify() is False
-    with pytest.raises(TrustContinuityError, match="hash-chain"):
+    with pytest.raises(TrustContinuityError, match="integrity"):
         DurableTrustAuthority(membership, MEMBERS[0], tmp_path / MEMBERS[0])
