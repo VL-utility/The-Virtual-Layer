@@ -62,7 +62,7 @@ def _exact_keys(value: Any, expected: set[str], name: str) -> Mapping[str, Any]:
 def transport_observation_from_response(
     response: Any,
     *,
-    authorization_header_sent: bool = False,
+    authorization_header_sent: bool | None = None,
     client_certificate_configured: bool | None = None,
 ) -> dict[str, Any]:
     """Create a local observation from PinnedHttpResponse; never records credentials."""
@@ -89,6 +89,10 @@ def transport_observation_from_response(
         _text(tls_fields["tls_cipher"], "tls_cipher")
         if type(tls_fields["tls_hostname_verified"]) is not bool:
             raise TransportAttestationError("tls_hostname_verified must be boolean.")
+    if authorization_header_sent is None:
+        authorization_header_sent = getattr(response, "authorization_header_sent", False)
+    if client_certificate_configured is None:
+        client_certificate_configured = getattr(response, "client_certificate_configured", None)
     if type(authorization_header_sent) is not bool:
         raise TransportAttestationError("authorization_header_sent must be boolean.")
     if client_certificate_configured is not None and type(client_certificate_configured) is not bool:
