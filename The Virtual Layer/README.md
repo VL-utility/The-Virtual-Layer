@@ -150,7 +150,7 @@ The external-memory and daemon path is hardened by `vl.net_guard`: a single DNS 
 
 The Stage 10.1 conformance suite covers DNS rebinding, mixed public/private DNS answers, metadata IPs, TLS trust, bearer-token refusal, mutual TLS, bounded peer reads, and authenticated multi-hop compute. A real three-network-namespace routed test is capability-gated and is reported as skipped when unprivileged namespaces are unavailable. The Stage 10 workflow reruns the observer/refinement and Structural Execution regression suites over the hardened transport stack.
 
- 
+
 ## Stage 10.2 — Verifiable Transport and Execution Attestations
 
 Stage 10.2 adds two independent Ed25519 assertions per remote hop: the peer signs its execution claim, and the local transport observer signs the pinned TLS facts that it observed. The verifier binds both identities, the TLS certificate fingerprint, request nonce, input/output digests, capsule lineage, and path receipt digest under an external trust policy. A durable SQLite replay ledger advances both signer sequences atomically. The trust boundary, refusal semantics, replay limits, and standalone Python/Node auditors are documented in [TRANSPORT_EXECUTION_ATTESTATIONS.md](docs/TRANSPORT_EXECUTION_ATTESTATIONS.md).
