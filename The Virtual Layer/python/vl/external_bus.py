@@ -61,6 +61,7 @@ from vl.transit import OnlineFlashStreamState, VirtualMemoryMovementView
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 PATH_RECEIPT_SCHEMA: str = "vl.path-compute-receipt.v1"
+ATTESTED_PATH_RECEIPT_SCHEMA: str = "vl.attested-path-compute-receipt.v1"
 DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
 _VALID_HOP_ROLES: frozenset[str] = frozenset({"l2_carrier", "l3_transform", "relay_compute"})
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -1252,6 +1253,79 @@ def verify_path_compute_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
         "local_bytes_received": decl_rx,
         "local_byte_ratio": round(decl_rx / max(1, sum_ext), 6),
         "receipt_digest": exp_rdg,
+        "status": "PASS",
+    }
+
+
+def verify_attested_path_compute_receipt(
+    bundle: Mapping[str, Any],
+    *,
+    trusted_reporters: Mapping[str, str],
+    trusted_peers: Mapping[str, Mapping[str, Any]],
+    expected_remote_hop_indices: Sequence[int] | None = None,
+) -> dict[str, Any]:
+    """Verify a legacy path receipt plus the signed transport evidence for each remote hop."""
+    expected = {"schema", "path_receipt", "attestations", "remote_hop_indices", "receipt_digest"}
+    if not isinstance(bundle, Mapping) or set(bundle.keys()) != expected:
+        raise AuthorityRefusedError("Malformed attested path receipt top-level keys.")
+    if bundle["schema"] != ATTESTED_PATH_RECEIPT_SCHEMA:
+        raise AuthorityRefusedError("Invalid attested path receipt schema.")
+    path_ver = verify_path_compute_receipt(bundle["path_receipt"])
+    indices = bundle["remote_hop_indices"]
+    if not isinstance(indices, list) or any(type(x) is not int or x < 0 for x in indices):
+        raise AuthorityRefusedError("remote_hop_indices must be a list of non-negative integers.")
+    if len(set(indices)) != len(indices) or indices != sorted(indices):
+        raise AuthorityRefusedError("remote_hop_indices must be sorted and unique.")
+    if expected_remote_hop_indices is not None and list(expected_remote_hop_indices) != indices:
+        raise AuthorityRefusedError("Attested remote hop set does not match the requested remote hops.")
+    records = bundle["attestations"]
+    if not isinstance(records, list) or len(records) != len(indices):
+        raise AuthorityRefusedError("Attestation record count does not match remote_hop_indices.")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    expected_digest = domain_digest(ATTESTED_PATH_RECEIPT_SCHEMA, body)
+    if bundle["receipt_digest"] != expected_digest:
+        raise AuthorityRefusedError("Attested path receipt digest mismatch.")
+
+    hops = bundle["path_receipt"]["hops"]
+    verified_attestations: list[dict[str, Any]] = []
+    seen_indices: set[int] = set()
+    for record in records:
+        if not isinstance(record, Mapping) or set(record.keys()) != {"hop_index", "attestation"}:
+            raise AuthorityRefusedError("Malformed attestation reference in attested path receipt.")
+        idx = record["hop_index"]
+        if type(idx) is not int or idx not in indices or idx in seen_indices or idx >= len(hops):
+            raise AuthorityRefusedError("Attestation reference has invalid or duplicate hop_index.")
+        seen_indices.add(idx)
+        summary = verify_transport_execution_attestation(
+            record["attestation"],
+            trusted_reporters=trusted_reporters,
+            trusted_peers=trusted_peers,
+            expected_path_receipt_digest=record["attestation"]["peer_claim"].get("path_receipt_digest"),
+        )
+        claim = record["attestation"]["peer_claim"]
+        hop = hops[idx]
+        if claim.get("schema") != "vl.transport-execution-claim.v2":
+            raise AuthorityRefusedError("Attested path remote hops require execution-claim v2.")
+        for key in ("hop_index", "hop_id", "input_digest", "output_digest", "stage_id"):
+            if claim.get(key) != (idx if key == "hop_index" else hop.get(key)):
+                if key != "stage_id":
+                    raise AuthorityRefusedError(f"Signed remote hop {key} does not match path receipt.")
+        if summary["peer_id"] != claim["peer_id"]:
+            raise AuthorityRefusedError("Attestation peer identity mismatch.")
+        if (
+            claim["hop_receipt"].get("input_digest") != hop["input_digest"]
+            or claim["hop_receipt"].get("output_digest") != hop["output_digest"]
+            or claim["hop_receipt"].get("hop_id") != hop["hop_id"]
+        ):
+            raise AuthorityRefusedError("Signed remote hop receipt does not match path receipt hop.")
+        verified_attestations.append(summary)
+    if seen_indices != set(indices):
+        raise AuthorityRefusedError("Missing transport attestation for one or more declared remote hops.")
+    return {
+        "attestations_verified": len(verified_attestations),
+        "attested_path_receipt_digest": expected_digest,
+        "path_receipt_digest": path_ver["receipt_digest"],
+        "remote_hop_indices": list(indices),
         "status": "PASS",
     }
 
