@@ -31,18 +31,18 @@ import json
 import math
 from pathlib import Path
 import re
+import ssl
 import struct
 import sys
 import threading
 import time
 from typing import Any, Protocol
-import urllib.error
 import urllib.parse
-import urllib.request
 
 from vl.authority import AuthorityRefusedError
 from vl.canonical import GENESIS_DIGEST, MAX_SAFE_INTEGER, canonical_bytes, domain_digest, sha256_hex
 from vl.capsule import KeyStateCapsule
+from vl.net_guard import pinned_http_request, resolve_and_pin_url
 from vl.sheaf import CellularSheaf
 from vl.stream_vision import NativeStreamingVisionObserver
 from vl.transit import OnlineFlashStreamState, VirtualMemoryMovementView
@@ -57,29 +57,6 @@ _CONTENT_RANGE_RE = re.compile(r"\Abytes\s+(\d+)-(\d+)/(\d+|\*)\Z")
 
 class ExternalBusError(ValueError):
     """Raised on invalid mount bounds, unsupported path stage ops, or malformed peer responses."""
-
-
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Fail-closed HTTP handler refusing all 3xx redirects to prevent open-redirect SSRF."""
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        raise AuthorityRefusedError(
-            f"Refused HTTP {code} redirect on external bus request to {newurl!r}."
-        )
-
-
-_STRICT_HTTP_OPENER = urllib.request.build_opener(
-    urllib.request.ProxyHandler({}),
-    _NoRedirectHandler(),
-)
 
 
 def _req_non_bool_int(val: Any, label: str, *, lo: int | None = None, hi: int | None = None) -> int:
@@ -114,23 +91,21 @@ def _ensure_workspace_root() -> None:
         sys.path.insert(0, ws)
 
 
-def _validate_http_url(url: str, allowed_hosts: Sequence[str]) -> urllib.parse.ParseResult:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        raise AuthorityRefusedError(f"Unsupported external space URL scheme {parsed.scheme!r}.")
-    if parsed.username is not None or parsed.password is not None:
-        raise AuthorityRefusedError("URL userinfo is forbidden on external space mounts.")
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
-        raise AuthorityRefusedError("Missing hostname on external space URL.")
-    allow = {h.strip().lower() for h in allowed_hosts if h.strip()}
-    if host not in allow:
-        raise AuthorityRefusedError(f"Host {host!r} is not in allowed_hosts {sorted(allow)}.")
-    try:
-        _ = parsed.port
-    except ValueError as exc:
-        raise AuthorityRefusedError(f"Malformed URL port: {exc}") from exc
-    return parsed
+def _validate_http_url(
+    url: str,
+    allowed_hosts: Sequence[str],
+    *,
+    resolver: Callable[..., list[Any]] | None = None,
+    allow_private_dns_ips: bool = False,
+) -> urllib.parse.ParseResult:
+    # Enforce full URL + post-DNS IP admissibility check via `vl.net_guard.resolve_and_pin_url`.
+    resolve_and_pin_url(
+        url,
+        allowed_hosts=allowed_hosts,
+        resolver=resolver,
+        allow_private_dns_ips=allow_private_dns_ips,
+    )
+    return urllib.parse.urlparse(url)
 
 
 # ============================================================================
@@ -322,7 +297,7 @@ class ProceduralExternalSpaceMount:
 
 
 class HttpRangeSpaceMount:
-    """Mount ANY remote HTTP/HTTPS byte-range endpoint without ever downloading the full resource."""
+    """Mount ANY remote HTTP/HTTPS byte-range endpoint via post-DNS IP-pinned transport without downloading the full resource."""
 
     def __init__(
         self,
@@ -333,47 +308,95 @@ class HttpRangeSpaceMount:
         total_bytes: int | None = None,
         timeout_seconds: float = 15.0,
         headers: Mapping[str, str] | None = None,
+        ca_file: str | Path | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        client_certfile: str | Path | None = None,
+        client_keyfile: str | Path | None = None,
+        resolver: Callable[..., list[Any]] | None = None,
+        allow_private_dns_ips: bool = False,
     ) -> None:
-        self._parsed = _validate_http_url(url, allowed_hosts)
+        self._allowed_hosts = tuple(allowed_hosts)
+        self._resolver = resolver
+        self._allow_private_dns_ips = bool(allow_private_dns_ips)
+        self._parsed = _validate_http_url(
+            url,
+            self._allowed_hosts,
+            resolver=self._resolver,
+            allow_private_dns_ips=self._allow_private_dns_ips,
+        )
         self._space_id = space_id
         self._url = url
         self._timeout = float(timeout_seconds)
         self._headers = dict(headers or {})
+        self._ca_file = ca_file
+        self._ssl_context = ssl_context
+        self._client_certfile = client_certfile
+        self._client_keyfile = client_keyfile
         self._total_bytes = (
             _req_non_bool_int(total_bytes, "HttpRangeSpaceMount.total_bytes", lo=0)
             if total_bytes is not None
             else self._probe_length()
         )
 
+    def _pinned_request(
+        self,
+        method: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        max_response_bytes: int | None = None,
+    ) -> Any:
+        return pinned_http_request(
+            self._url,
+            method=method,
+            headers=headers,
+            allowed_hosts=self._allowed_hosts,
+            timeout_seconds=self._timeout,
+            max_response_bytes=max_response_bytes,
+            refuse_redirects=True,
+            ca_file=self._ca_file,
+            ssl_context=self._ssl_context,
+            client_certfile=self._client_certfile,
+            client_keyfile=self._client_keyfile,
+            resolver=self._resolver,
+            allow_private_dns_ips=self._allow_private_dns_ips,
+        )
+
     def _probe_length(self) -> int:
-        req = urllib.request.Request(self._url, headers=self._headers, method="HEAD")
         try:
-            with _STRICT_HTTP_OPENER.open(req, timeout=self._timeout) as resp:
-                cl = resp.headers.get("Content-Length")
+            resp = self._pinned_request("HEAD", headers=self._headers, max_response_bytes=0)
+            if 200 <= resp.status < 300:
+                cl = resp.headers.get("content-length")
                 if cl is not None and cl.strip().isdigit():
                     return int(cl.strip())
+            elif resp.status in (401, 403):
+                raise AuthorityRefusedError(f"HEAD probe refused for {self._url}: HTTP {resp.status}")
+            elif resp.status not in (405, 501):
+                raise ExternalBusError(f"HEAD probe failed for {self._url}: HTTP {resp.status}")
         except AuthorityRefusedError:
             raise
-        except urllib.error.HTTPError as exc:
-            if exc.code not in (405, 501):
-                raise ExternalBusError(f"HEAD probe failed for {self._url}: HTTP {exc.code}") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            raise ExternalBusError(f"HEAD probe failed for {self._url}: {exc}") from exc
+
         # Fallback: single-byte Range probe (`Content-Range: bytes 0-0/<total>`)
         hdrs = dict(self._headers)
         hdrs["Range"] = "bytes=0-0"
-        req2 = urllib.request.Request(self._url, headers=hdrs, method="GET")
         try:
-            with _STRICT_HTTP_OPENER.open(req2, timeout=self._timeout) as resp:
-                cr = resp.headers.get("Content-Range", "")
-                if "/" in cr:
-                    tail = cr.rsplit("/", 1)[1].strip()
-                    if tail.isdigit():
-                        return int(tail)
-                cl = resp.headers.get("Content-Length")
-                if cl is not None and cl.strip().isdigit():
-                    return int(cl.strip())
+            resp2 = self._pinned_request("GET", headers=hdrs, max_response_bytes=16)
+            if resp2.status in (401, 403):
+                raise AuthorityRefusedError(f"Range probe refused for {self._url}: HTTP {resp2.status}")
+            if resp2.status not in (200, 206):
+                raise ExternalBusError(f"Range length probe failed for {self._url}: HTTP {resp2.status}")
+            cr = resp2.headers.get("content-range", "")
+            if "/" in cr:
+                tail = cr.rsplit("/", 1)[1].strip()
+                if tail.isdigit():
+                    return int(tail)
+            cl = resp2.headers.get("content-length")
+            if cl is not None and cl.strip().isdigit():
+                return int(cl.strip())
         except AuthorityRefusedError:
             raise
-        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        except (http.client.HTTPException, OSError) as exc:
             raise ExternalBusError(f"Range length probe failed for {self._url}: {exc}") from exc
         raise ExternalBusError(f"Could not determine total_bytes for {self._url}.")
 
@@ -399,37 +422,36 @@ class HttpRangeSpaceMount:
         hdrs = dict(self._headers)
         end_inclusive = offset + length - 1
         hdrs["Range"] = f"bytes={offset}-{end_inclusive}"
-        req = urllib.request.Request(self._url, headers=hdrs, method="GET")
         try:
-            with _STRICT_HTTP_OPENER.open(req, timeout=self._timeout) as resp:
-                if resp.status == 206:
-                    cr_raw = (resp.headers.get("Content-Range") or "").strip()
-                    m = _CONTENT_RANGE_RE.fullmatch(cr_raw)
-                    if m is None:
-                        raise AuthorityRefusedError(
-                            f"Remote endpoint {self._url} returned HTTP 206 with missing/malformed Content-Range {cr_raw!r}."
-                        )
-                    r_start = int(m.group(1), 10)
-                    r_end = int(m.group(2), 10)
-                    r_tot = m.group(3)
-                    if r_start != offset or r_end != end_inclusive:
-                        raise AuthorityRefusedError(
-                            f"HTTP 206 Content-Range mismatch for {self._url}: requested {offset}-{end_inclusive}, got {r_start}-{r_end}."
-                        )
-                    if r_tot != "*" and int(r_tot, 10) != self._total_bytes:
-                        raise AuthorityRefusedError(
-                            f"HTTP 206 Content-Range total mismatch for {self._url}: expected {self._total_bytes}, got {r_tot}."
-                        )
-                    data = resp.read(length + 1)
-                elif resp.status == 200 and offset == 0 and length == self._total_bytes:
-                    data = resp.read(length + 1)
-                else:
+            resp = self._pinned_request("GET", headers=hdrs, max_response_bytes=length)
+            if resp.status == 206:
+                cr_raw = (resp.headers.get("content-range") or "").strip()
+                m = _CONTENT_RANGE_RE.fullmatch(cr_raw)
+                if m is None:
                     raise AuthorityRefusedError(
-                        f"Remote endpoint {self._url} did not honor HTTP 206 Range request (status={resp.status})."
+                        f"Remote endpoint {self._url} returned HTTP 206 with missing/malformed Content-Range {cr_raw!r}."
                     )
+                r_start = int(m.group(1), 10)
+                r_end = int(m.group(2), 10)
+                r_tot = m.group(3)
+                if r_start != offset or r_end != end_inclusive:
+                    raise AuthorityRefusedError(
+                        f"HTTP 206 Content-Range mismatch for {self._url}: requested {offset}-{end_inclusive}, got {r_start}-{r_end}."
+                    )
+                if r_tot != "*" and int(r_tot, 10) != self._total_bytes:
+                    raise AuthorityRefusedError(
+                        f"HTTP 206 Content-Range total mismatch for {self._url}: expected {self._total_bytes}, got {r_tot}."
+                    )
+                data = resp.body
+            elif resp.status == 200 and offset == 0 and length == self._total_bytes:
+                data = resp.body
+            else:
+                raise AuthorityRefusedError(
+                    f"Remote endpoint {self._url} did not honor HTTP 206 Range request (status={resp.status})."
+                )
         except AuthorityRefusedError:
             raise
-        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        except (http.client.HTTPException, OSError) as exc:
             raise ExternalBusError(f"HTTP Range fetch failed for {self._url}: {exc}") from exc
         if len(data) != length:
             raise AuthorityRefusedError(
@@ -439,7 +461,7 @@ class HttpRangeSpaceMount:
 
 
 class PeerDaemonSpaceMount:
-    """Mount an external space hosted by a remote `VL-Daemon` peer via `/v1/ext/window`."""
+    """Mount an external space hosted by a remote `VL-Daemon` peer via post-DNS IP-pinned `/v1/ext/window`."""
 
     def __init__(
         self,
@@ -450,22 +472,67 @@ class PeerDaemonSpaceMount:
         allowed_hosts: Sequence[str] = DEFAULT_ALLOWED_HOSTS,
         auth_token: str | None = None,
         timeout_seconds: float = 15.0,
+        ca_file: str | Path | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        client_certfile: str | Path | None = None,
+        client_keyfile: str | Path | None = None,
+        resolver: Callable[..., list[Any]] | None = None,
+        allow_private_dns_ips: bool = False,
     ) -> None:
         self._base_url = daemon_url.rstrip("/")
-        _validate_http_url(self._base_url, allowed_hosts)
+        self._allowed_hosts = tuple(allowed_hosts)
+        self._resolver = resolver
+        self._allow_private_dns_ips = bool(allow_private_dns_ips)
+        _validate_http_url(
+            self._base_url,
+            self._allowed_hosts,
+            resolver=self._resolver,
+            allow_private_dns_ips=self._allow_private_dns_ips,
+        )
         self._space_id = space_id
         self._remote_space_id = remote_space_id
         self._auth_token = auth_token
         self._timeout = float(timeout_seconds)
+        self._ca_file = ca_file
+        self._ssl_context = ssl_context
+        self._client_certfile = client_certfile
+        self._client_keyfile = client_keyfile
         self._total_bytes = self._probe_remote_size()
 
     def _get_json(self, path: str) -> dict[str, Any]:
         headers = {"User-Agent": "VLExternalBus/0.1"}
         if self._auth_token:
             headers["Authorization"] = f"Bearer {self._auth_token}"
-        req = urllib.request.Request(f"{self._base_url}{path}", headers=headers, method="GET")
-        with _STRICT_HTTP_OPENER.open(req, timeout=self._timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            resp = pinned_http_request(
+                f"{self._base_url}{path}",
+                method="GET",
+                headers=headers,
+                allowed_hosts=self._allowed_hosts,
+                timeout_seconds=self._timeout,
+                refuse_redirects=True,
+                ca_file=self._ca_file,
+                ssl_context=self._ssl_context,
+                client_certfile=self._client_certfile,
+                client_keyfile=self._client_keyfile,
+                resolver=self._resolver,
+                allow_private_dns_ips=self._allow_private_dns_ips,
+            )
+        except AuthorityRefusedError:
+            raise
+        except (http.client.HTTPException, OSError) as exc:
+            raise ExternalBusError(f"PeerDaemonSpaceMount request failed for {self._base_url}{path}: {exc}") from exc
+        if resp.status in (401, 403):
+            raise AuthorityRefusedError(
+                f"PeerDaemonSpaceMount refused by {self._base_url}: HTTP {resp.status} "
+                f"{resp.body.decode('utf-8', errors='replace')}"
+            )
+        if not (200 <= resp.status < 300):
+            raise ExternalBusError(
+                f"PeerDaemonSpaceMount error from {self._base_url}: HTTP {resp.status} "
+                f"{resp.body.decode('utf-8', errors='replace')}"
+            )
+        return json.loads(resp.body.decode("utf-8"))
 
     def _probe_remote_size(self) -> int:
         doc = self._get_json("/v1/ext/spaces")
@@ -1179,7 +1246,7 @@ def verify_path_compute_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
 
 class ActivePathComputeFabric:
     """Orchestrates multi-hop active path computation across local hops, Linux kernel paths,
-    and remote `VL-Daemon` peer relays, enforcing fail-closed cryptographic hop-chain receipts."""
+    and remote TLS/auth-hardened `VL-Daemon` peer relays, enforcing fail-closed cryptographic hop-chain receipts."""
 
     def __init__(
         self,
@@ -1187,10 +1254,22 @@ class ActivePathComputeFabric:
         *,
         allowed_peer_hosts: Sequence[str] = DEFAULT_ALLOWED_HOSTS,
         timeout_seconds: float = 30.0,
+        ca_file: str | Path | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        client_certfile: str | Path | None = None,
+        client_keyfile: str | Path | None = None,
+        resolver: Callable[..., list[Any]] | None = None,
+        allow_private_dns_ips: bool = False,
     ) -> None:
         self.external_bus = external_bus
         self.allowed_peer_hosts = tuple(allowed_peer_hosts)
         self.timeout_seconds = float(timeout_seconds)
+        self.ca_file = ca_file
+        self.ssl_context = ssl_context
+        self.client_certfile = client_certfile
+        self.client_keyfile = client_keyfile
+        self.resolver = resolver
+        self.allow_private_dns_ips = bool(allow_private_dns_ips)
 
     def _call_remote_hop(
         self,
@@ -1199,9 +1278,9 @@ class ActivePathComputeFabric:
         incoming_payload: Mapping[str, Any] | None,
         hop_id: str,
         auth_token: str | None = None,
+        ca_file: str | Path | None = None,
     ) -> dict[str, Any]:
         base = peer_url.rstrip("/")
-        _validate_http_url(base, self.allowed_peer_hosts)
         req_body = {
             "hop_id": hop_id,
             "incoming_payload": dict(incoming_payload) if incoming_payload is not None else None,
@@ -1210,21 +1289,40 @@ class ActivePathComputeFabric:
         raw = json.dumps(req_body, sort_keys=True, allow_nan=False).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
-            "User-Agent": "VLPathFabric/0.1",
+            "User-Agent": "VLPathFabric/0.2",
         }
         if auth_token:
             headers["Authorization"] = f"Bearer {auth_token}"
-        req = urllib.request.Request(f"{base}/v1/path/execute", data=raw, headers=headers, method="POST")
+        eff_ca = ca_file if ca_file is not None else self.ca_file
         try:
-            with _STRICT_HTTP_OPENER.open(req, timeout=self.timeout_seconds) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+            resp = pinned_http_request(
+                f"{base}/v1/path/execute",
+                method="POST",
+                headers=headers,
+                body=raw,
+                allowed_hosts=self.allowed_peer_hosts,
+                timeout_seconds=self.timeout_seconds,
+                refuse_redirects=True,
+                ca_file=eff_ca,
+                ssl_context=(None if ca_file is not None else self.ssl_context),
+                client_certfile=self.client_certfile,
+                client_keyfile=self.client_keyfile,
+                resolver=self.resolver,
+                allow_private_dns_ips=self.allow_private_dns_ips,
+            )
         except AuthorityRefusedError:
             raise
-        except urllib.error.HTTPError as exc:
-            err_txt = exc.read().decode("utf-8", errors="replace")
-            if exc.code in (401, 403):
-                raise AuthorityRefusedError(f"Remote hop {peer_url} refused: HTTP {exc.code} {err_txt}") from exc
-            raise ExternalBusError(f"Remote hop {peer_url} failed: HTTP {exc.code} {err_txt}") from exc
+        except ssl.SSLError as exc:
+            raise AuthorityRefusedError(f"Remote hop {peer_url} TLS verification failed: {exc}") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            raise ExternalBusError(f"Remote hop {peer_url} transport failed: {exc}") from exc
+        if resp.status in (401, 403):
+            err_txt = resp.body.decode("utf-8", errors="replace")
+            raise AuthorityRefusedError(f"Remote hop {peer_url} refused: HTTP {resp.status} {err_txt}")
+        if not (200 <= resp.status < 300):
+            err_txt = resp.body.decode("utf-8", errors="replace")
+            raise ExternalBusError(f"Remote hop {peer_url} failed: HTTP {resp.status} {err_txt}")
+        return json.loads(resp.body.decode("utf-8"))
 
     def execute_pipeline(
         self,
@@ -1247,6 +1345,7 @@ class ActivePathComputeFabric:
             hop_id = str(spec.get("hop_id", f"hop-{idx}"))
             peer_url = spec.get("peer_url")
             auth_tok = spec.get("auth_token")
+            hop_ca = spec.get("ca_file")
             stage = spec.get("stage", spec)
             expected_op = str(stage.get("op", "")).strip()
             if not expected_op:
@@ -1259,7 +1358,12 @@ class ActivePathComputeFabric:
                 expected_role = str(stage.get("role", "relay_compute")).strip()
             if peer_url:
                 res = self._call_remote_hop(
-                    str(peer_url), stage, cur_payload, hop_id, auth_token=(str(auth_tok) if auth_tok else None)
+                    str(peer_url),
+                    stage,
+                    cur_payload,
+                    hop_id,
+                    auth_token=(str(auth_tok) if auth_tok else None),
+                    ca_file=(str(hop_ca) if hop_ca else None),
                 )
             else:
                 res = execute_local_path_stage(

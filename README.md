@@ -60,3 +60,7 @@ All four convergence milestones (`M9.1`–`M9.4`) plus adversarial security, con
 ## Structural evidence and deterministic execution
 
 The implementation couples active Structural Vision, external-memory navigation, path computation, and portable Key State Capsules with finite, replayable observer-refinement evidence. Cost-bounded action refinement uses exact rational search and explicit uncertainty states; causal model-state range reads are page-bounded and content-address verified. The native core exposes ordered F32/F64 accumulation policies through a versioned C ABI, while the import-free WASM nucleus retains both VLKC capsule stepping and periodic-ring Rule 90 navigation. These capabilities are documented and exercised by the workspace's regression suites.
+
+## Stage 10.1 Network Trust Boundary
+
+The external-memory and path-compute boundary now uses post-DNS IP pinning, strict address admissibility, TLS hostname verification, optional mutual TLS, and authenticated daemon federation. This hardens the transport that carries path-compute work; it complements rather than replaces the cryptographic hop receipt. See [Stage 10.1 network trust boundary](The%20Virtual%20Layer/docs/STAGE10_NETWORK_TRUST_BOUNDARY.md).

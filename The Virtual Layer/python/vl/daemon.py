@@ -13,8 +13,9 @@ Owns one durable local workspace (`--data-dir`) uniting Wedge A and Wedge B:
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import hmac
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -22,14 +23,13 @@ import os
 from pathlib import Path
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
 
 from vl.accel import BRIDGE
@@ -48,6 +48,7 @@ from vl.external_bus import (
 )
 from vl.ground import NavigationCostVector
 from vl.ir import VLRouter, VLRouterError
+from vl.net_guard import build_server_ssl_context, pinned_http_request
 from vl.perception import inspect_raw_artifact
 from vl.store import DiskPageSpace, PersistentCasRegister, PersistentStructuralMemory
 from vl.triad import EpistemicAdmissionError, EpistemicStatus
@@ -98,6 +99,9 @@ class VLDaemonRuntime:
         cost_ceiling: NavigationCostVector | None = None,
         max_external_local_bytes: int = 262_144,
         allowed_external_hosts: Sequence[str] = DEFAULT_ALLOWED_HOSTS,
+        tls_ca_file: str | Path | None = None,
+        tls_client_certfile: str | Path | None = None,
+        tls_client_keyfile: str | Path | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -105,6 +109,9 @@ class VLDaemonRuntime:
         self.allowed_external_hosts: tuple[str, ...] = tuple(
             h.strip().lower() for h in allowed_external_hosts if isinstance(h, str) and h.strip()
         )
+        self.tls_ca_file = tls_ca_file
+        self.tls_client_certfile = tls_client_certfile
+        self.tls_client_keyfile = tls_client_keyfile
 
         self.page_space = DiskPageSpace(self.data_dir / "pagespace")
         self.memory = PersistentStructuralMemory(self.data_dir / "memory", page_space=self.page_space)
@@ -126,7 +133,11 @@ class VLDaemonRuntime:
         )
         self.external_bus = ExternalMemoryBus(max_local_bytes=max_external_local_bytes)
         self.path_fabric = ActivePathComputeFabric(
-            self.external_bus, allowed_peer_hosts=self.allowed_external_hosts
+            self.external_bus,
+            allowed_peer_hosts=self.allowed_external_hosts,
+            ca_file=self.tls_ca_file,
+            client_certfile=self.tls_client_certfile,
+            client_keyfile=self.tls_client_keyfile,
         )
         self.router = VLRouter(
             page_space=self.page_space,
@@ -634,6 +645,9 @@ class VLDaemonRuntime:
                 url=str(payload["url"]),
                 allowed_hosts=effective_allow,
                 total_bytes=(None if raw_tb is None else _req_i(raw_tb, "total_bytes")),
+                ca_file=self.tls_ca_file,
+                client_certfile=self.tls_client_certfile,
+                client_keyfile=self.tls_client_keyfile,
             )
         elif kind == "bytes":
             raw_b64 = payload.get("data_b64")
@@ -647,8 +661,16 @@ class VLDaemonRuntime:
 
     def execute_path_compute(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         if "hops" in payload:
+            raw_hops = payload["hops"]
+            if not isinstance(raw_hops, list):
+                raise VLRouterError("execute_path_compute 'hops' must be a list.")
+            for idx, h in enumerate(raw_hops):
+                if isinstance(h, Mapping) and "ca_file" in h and h["ca_file"] is not None:
+                    raise AuthorityRefusedError(
+                        f"Caller-supplied hops[{idx}].ca_file is forbidden over HTTP; configure daemon tls_ca_file instead."
+                    )
             return self.path_fabric.execute_pipeline(
-                list(payload["hops"]),
+                list(raw_hops),
                 pipeline_id=str(payload.get("pipeline_id", "daemon.path")),
                 initial_input=payload.get("initial_input"),
             )
@@ -675,7 +697,7 @@ class VLDaemonRuntime:
 # ============================================================================
 
 class VLDaemonHTTPServer:
-    """Threaded local HTTP JSON server exposing `VLDaemonRuntime` (loopback-only unless `auth_token` is set)."""
+    """Threaded local HTTP/HTTPS JSON server exposing `VLDaemonRuntime` (loopback-only unless `auth_token` is set)."""
 
     def __init__(
         self,
@@ -684,6 +706,11 @@ class VLDaemonHTTPServer:
         host: str = "127.0.0.1",
         port: int = 7331,
         auth_token: str | None = None,
+        ssl_certfile: str | Path | None = None,
+        ssl_keyfile: str | Path | None = None,
+        ssl_cafile: str | Path | None = None,
+        require_client_cert: bool = False,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         if type(host) is not str:
             raise ValueError("host must be a string.")
@@ -691,6 +718,20 @@ class VLDaemonHTTPServer:
         self.host = host.strip()
         self.port = port
         self.auth_token: str | None = _validate_auth_token(auth_token)
+        self._ssl_context: ssl.SSLContext | None
+        if ssl_context is not None:
+            self._ssl_context = ssl_context
+        elif ssl_certfile is not None:
+            self._ssl_context = build_server_ssl_context(
+                ssl_certfile,
+                ssl_keyfile,
+                cafile=ssl_cafile,
+                require_client_cert=require_client_cert,
+            )
+        else:
+            if ssl_keyfile is not None or require_client_cert:
+                raise ValueError("ssl_keyfile / require_client_cert requires ssl_certfile or ssl_context.")
+            self._ssl_context = None
         self._validate_bind_policy()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -883,15 +924,55 @@ class VLDaemonHTTPServer:
         return int(self._httpd.server_address[1])
 
     @property
+    def tls_enabled(self) -> bool:
+        return self._ssl_context is not None
+
+    @property
     def base_url(self) -> str:
+        scheme = "https" if self._ssl_context is not None else "http"
         host_fmt = f"[{self.host}]" if ":" in self.host else self.host
-        return f"http://{host_fmt}:{self.bound_port}"
+        return f"{scheme}://{host_fmt}:{self.bound_port}"
 
     def bind(self) -> str:
         self._validate_bind_policy()
         if self._httpd is None:
-            server_cls = _IPv6ThreadingHTTPServer if ":" in self.host else ThreadingHTTPServer
-            self._httpd = server_cls((self.host, self.port), self._build_handler())
+            base_cls = _IPv6ThreadingHTTPServer if ":" in self.host else ThreadingHTTPServer
+            ssl_ctx = self._ssl_context
+
+            class _QuietTLSServer(base_cls):  # type: ignore[valid-type,misc]
+                def process_request_thread(self, request: Any, client_address: Any) -> None:
+                    if ssl_ctx is not None:
+                        sock_to_close: Any = request
+                        try:
+                            tls_sock = ssl_ctx.wrap_socket(
+                                request, server_side=True, do_handshake_on_connect=False
+                            )
+                            sock_to_close = tls_sock
+                            tls_sock.do_handshake()
+                            request = tls_sock
+                        except (ssl.SSLError, OSError):
+                            try:
+                                sock_to_close.shutdown(socket.SHUT_WR)
+                                sock_to_close.settimeout(0.05)
+                                drained = 0
+                                while drained < 16384:
+                                    chunk = socket.socket.recv(sock_to_close, 4096)
+                                    if not chunk:
+                                        break
+                                    drained += len(chunk)
+                            except OSError:
+                                pass
+                            self.shutdown_request(sock_to_close)
+                            return
+                    super().process_request_thread(request, client_address)
+
+                def handle_error(self, request: Any, client_address: Any) -> None:
+                    exc = sys.exc_info()[1]
+                    if isinstance(exc, (ssl.SSLError, ConnectionResetError, BrokenPipeError)):
+                        return
+                    super().handle_error(request, client_address)
+
+            self._httpd = _QuietTLSServer((self.host, self.port), self._build_handler())
         return self.base_url
 
     def start_background(self) -> str:
@@ -927,7 +1008,7 @@ class VLDaemonHTTPServer:
 
 
 class VLDaemonClient:
-    """Zero-dependency HTTP client for talking to a running `VL-Daemon`."""
+    """Zero-dependency IP-pinned HTTP/HTTPS client for talking to a running `VL-Daemon`."""
 
     def __init__(
         self,
@@ -935,34 +1016,73 @@ class VLDaemonClient:
         *,
         timeout_seconds: float = 60.0,
         auth_token: str | None = None,
+        ca_file: str | Path | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        client_certfile: str | Path | None = None,
+        client_keyfile: str | Path | None = None,
+        allowed_hosts: Sequence[str] | None = None,
+        resolver: Callable[..., list[Any]] | None = None,
+        allow_private_dns_ips: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
         self.auth_token: str | None = _validate_auth_token(auth_token)
+        self.ca_file = ca_file
+        self.ssl_context = ssl_context
+        self.client_certfile = client_certfile
+        self.client_keyfile = client_keyfile
+        self.resolver = resolver
+        self.allow_private_dns_ips = bool(allow_private_dns_ips)
+        if allowed_hosts is not None:
+            self._allowed_hosts = tuple(allowed_hosts)
+        else:
+            parsed = urllib.parse.urlparse(self.base_url)
+            host = (parsed.hostname or "").strip().lower().strip("[]")
+            self._allowed_hosts = (host,) if host else DEFAULT_ALLOWED_HOSTS
 
     def _req(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         data = None if body is None else json.dumps(body).encode()
-        headers = {"User-Agent": "VLDaemonClient/0.1"}
+        headers = {"User-Agent": "VLDaemonClient/0.2"}
         if self.auth_token is not None:
             headers["Authorization"] = f"Bearer {self.auth_token}"
         if data is not None:
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            raw_err = exc.read().decode("utf-8", errors="replace")
-            try:
-                parsed_err = json.loads(raw_err)
-                msg = parsed_err.get("error", raw_err) if isinstance(parsed_err, dict) else raw_err
-            except (json.JSONDecodeError, TypeError, ValueError):
-                msg = raw_err
-            if exc.code == 401:
-                raise AuthorityRefusedError(f"HTTP 401: {msg}") from exc
-            if exc.code == 403:
-                raise AuthorityRefusedError(str(msg)) from exc
-            raise VLRouterError(f"HTTP {exc.code}: {msg}") from exc
+            resp = pinned_http_request(
+                f"{self.base_url}{path}",
+                method=method,
+                headers=headers,
+                body=data,
+                allowed_hosts=self._allowed_hosts,
+                timeout_seconds=self.timeout_seconds,
+                refuse_redirects=True,
+                ca_file=self.ca_file,
+                ssl_context=self.ssl_context,
+                client_certfile=self.client_certfile,
+                client_keyfile=self.client_keyfile,
+                resolver=self.resolver,
+                allow_private_dns_ips=self.allow_private_dns_ips,
+            )
+        except AuthorityRefusedError:
+            raise
+        except ssl.SSLError as exc:
+            raise AuthorityRefusedError(f"TLS verification failed for {self.base_url}: {exc}") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            raise VLRouterError(f"Daemon transport error for {self.base_url}{path}: {exc}") from exc
+
+        if 200 <= resp.status < 300:
+            return json.loads(resp.body.decode("utf-8"))
+        raw_err = resp.body.decode("utf-8", errors="replace")
+        try:
+            parsed_err = json.loads(raw_err)
+            msg = parsed_err.get("error", raw_err) if isinstance(parsed_err, dict) else raw_err
+        except (json.JSONDecodeError, TypeError, ValueError):
+            msg = raw_err
+        if resp.status == 401:
+            raise AuthorityRefusedError(f"HTTP 401: {msg}")
+        if resp.status == 403:
+            raise AuthorityRefusedError(str(msg))
+        raise VLRouterError(f"HTTP {resp.status}: {msg}")
 
     def status(self) -> dict[str, Any]:
         return self._req("GET", "/v1/status")
