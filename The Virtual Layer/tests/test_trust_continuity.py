@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -30,7 +31,7 @@ from vl.trust_lifecycle import (
     build_trust_peer_record,
 )
 
-NOW = 1_795_000_000_000
+NOW = int(time.time() * 1000)
 REGISTRY_ID = "vl-continuity-test-registry"
 MEMBERS = ("anchor-a", "anchor-b", "anchor-c")
 
@@ -69,7 +70,7 @@ def _registry(
         authority_keypair=_root_key(),
         peers=[] if peers is None else peers,
         issued_at_epoch_ms=NOW + version * 100,
-        expires_at_epoch_ms=NOW + version * 100 + 100_000,
+        expires_at_epoch_ms=NOW + version * 100 + 86_400_000,
     )
 
 
@@ -82,6 +83,8 @@ def _cluster(tmp_path: Path):
         lineage_id="vl-production-trust-lineage",
         registry_id=REGISTRY_ID,
         coordinator_id=MEMBERS[0],
+        registry_authority_id="registry-root",
+        registry_authority_public_key_hex=_root_key().public_key_hex,
         member_ids=MEMBERS,
         member_public_keys={member: identity.public_key_hex for member, identity in identities.items()},
     )
@@ -105,6 +108,7 @@ def _proposal(membership: TrustContinuityMembership, registry: dict) -> TrustCon
         ),
         registry_digest=registry["registry_digest"],
         proposer_id=membership.coordinator_id,
+        registry_document=registry,
     )
 
 
