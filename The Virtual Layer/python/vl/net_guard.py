@@ -58,6 +58,12 @@ class PinnedHttpResponse:
     pinned_ip: str
     host: str
     scheme: str
+    port: int = 443
+    tls_peer_cert_sha256: str | None = None
+    tls_version: str | None = None
+    tls_cipher: str | None = None
+    alpn_protocol: str | None = None
+    tls_hostname_verified: bool = False
 
     def get_all_headers(self, name: str) -> list[str]:
         low = name.lower()
@@ -357,6 +363,7 @@ def pinned_http_request(
         req_hdrs["Content-Length"] = str(len(body))
 
     conn: http.client.HTTPConnection
+    ctx: ssl.SSLContext | None = None
     if pin.scheme == "https":
         ctx = build_client_ssl_context(
             ca_file=ca_file,
@@ -372,6 +379,28 @@ def pinned_http_request(
         conn.request(method_up, pin.target, body=body, headers=req_hdrs)
         resp = conn.getresponse()
         status = int(resp.status)
+        tls_peer_cert_sha256: str | None = None
+        tls_version: str | None = None
+        tls_cipher: str | None = None
+        alpn_protocol: str | None = None
+        tls_hostname_verified = False
+        if pin.scheme == "https":
+            tls_sock = conn.sock
+            if tls_sock is None:
+                raise AuthorityRefusedError("HTTPS response has no live TLS socket for peer evidence.")
+            cert_der = tls_sock.getpeercert(binary_form=True)
+            if not cert_der:
+                raise AuthorityRefusedError("HTTPS peer did not provide a certificate.")
+            tls_peer_cert_sha256 = hashlib.sha256(cert_der).hexdigest()
+            tls_version = tls_sock.version()
+            cipher_info = tls_sock.cipher()
+            tls_cipher = cipher_info[0] if cipher_info else None
+            alpn_protocol = tls_sock.selected_alpn_protocol()
+            tls_hostname_verified = bool(
+                ctx is not None
+                and ctx.check_hostname
+                and ctx.verify_mode == ssl.CERT_REQUIRED
+            )
         raw_items = tuple((str(k), str(v)) for k, v in resp.getheaders())
         hdr_map = {k.lower(): v for k, v in raw_items}
         if refuse_redirects and 300 <= status < 400:
@@ -397,6 +426,12 @@ def pinned_http_request(
             pinned_ip=getattr(conn, "connected_ip", pin.pinned_ip),
             host=pin.hostname,
             scheme=pin.scheme,
+            port=pin.port,
+            tls_peer_cert_sha256=tls_peer_cert_sha256,
+            tls_version=tls_version,
+            tls_cipher=tls_cipher,
+            alpn_protocol=alpn_protocol,
+            tls_hostname_verified=tls_hostname_verified,
         )
     finally:
         conn.close()
