@@ -2482,7 +2482,7 @@ fn policy_linear_f32_scalar(
             POLICY_LINEAR_F32_FMA => {
                 let mut accumulator = initial;
                 for col in 0..cols {
-                    accumulator = accumulator.mul_add(input[col], row_weights[col]);
+                    accumulator = input[col].mul_add(row_weights[col], accumulator);
                     if !accumulator.is_finite() {
                         return -2;
                     }
@@ -2507,9 +2507,9 @@ fn policy_linear_f32_scalar(
             POLICY_LINEAR_F64_FMA => {
                 let mut accumulator = initial as f64;
                 for col in 0..cols {
-                    accumulator = accumulator.mul_add(
-                        input[col] as f64,
+                    accumulator = (input[col] as f64).mul_add(
                         row_weights[col] as f64,
+                        accumulator,
                     );
                     if !accumulator.is_finite() {
                         return -2;
