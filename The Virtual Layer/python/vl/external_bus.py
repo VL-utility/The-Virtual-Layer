@@ -1296,26 +1296,38 @@ def verify_attested_path_compute_receipt(
         if type(idx) is not int or idx not in indices or idx in seen_indices or idx >= len(hops):
             raise AuthorityRefusedError("Attestation reference has invalid or duplicate hop_index.")
         seen_indices.add(idx)
+        claim = record["attestation"]["peer_claim"]
         summary = verify_transport_execution_attestation(
             record["attestation"],
             trusted_reporters=trusted_reporters,
             trusted_peers=trusted_peers,
-            expected_path_receipt_digest=record["attestation"]["peer_claim"].get("path_receipt_digest"),
+            expected_request_id=record["attestation"].get("request_id"),
+            expected_path_receipt_digest=claim.get("path_receipt_digest"),
         )
-        claim = record["attestation"]["peer_claim"]
         hop = hops[idx]
         if claim.get("schema") != "vl.transport-execution-claim.v2":
             raise AuthorityRefusedError("Attested path remote hops require execution-claim v2.")
-        for key in ("hop_index", "hop_id", "input_digest", "output_digest", "stage_id"):
-            if claim.get(key) != (idx if key == "hop_index" else hop.get(key)):
-                if key != "stage_id":
-                    raise AuthorityRefusedError(f"Signed remote hop {key} does not match path receipt.")
+        bindings = {
+            "hop_index": idx,
+            "hop_id": hop["hop_id"],
+            "input_digest": hop["input_digest"],
+            "output_digest": hop["output_digest"],
+        }
+        for key, expected_value in bindings.items():
+            if claim.get(key) != expected_value:
+                raise AuthorityRefusedError(f"Signed remote hop {key} does not match path receipt.")
         if summary["peer_id"] != claim["peer_id"]:
             raise AuthorityRefusedError("Attestation peer identity mismatch.")
+        receipt = claim["hop_receipt"]
         if (
-            claim["hop_receipt"].get("input_digest") != hop["input_digest"]
-            or claim["hop_receipt"].get("output_digest") != hop["output_digest"]
-            or claim["hop_receipt"].get("hop_id") != hop["hop_id"]
+            receipt.get("input_digest") != hop["input_digest"]
+            or receipt.get("output_digest") != hop["output_digest"]
+            or receipt.get("hop_id") != hop["hop_id"]
+            or receipt.get("op") != hop["op"]
+            or receipt.get("role") != hop["role"]
+            or receipt.get("delta_ttl") != hop["delta_ttl"]
+            or receipt.get("external_bytes_scanned") != hop["external_bytes_scanned"]
+            or receipt.get("emitted_bytes") != hop["emitted_bytes"]
         ):
             raise AuthorityRefusedError("Signed remote hop receipt does not match path receipt hop.")
         verified_attestations.append(summary)
