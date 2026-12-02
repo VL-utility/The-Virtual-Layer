@@ -758,7 +758,7 @@ class DurableTrustAuthority:
         certificate: TrustPrepareCertificate,
     ) -> TrustCommitDecision:
         """Fsync a commit decision only after validating the exact majority certificate."""
-        self._validate_proposal(proposal)
+        self._validate_proposal(proposal, require_current_registry=True)
         _verify_certificate(certificate, proposal, self.membership)
         with self._thread_lock, advisory_file_lock(self._lock_path):
             conn = self._connect()
