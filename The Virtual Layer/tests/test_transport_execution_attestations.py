@@ -299,10 +299,10 @@ def _make_test_pki(cert_dir: Path):
     ca_key = cert_dir / "ca.key"
     ca_config = cert_dir / "ca.cnf"
     ca_config.write_text(
-        "[req]\\ndistinguished_name=dn\\nx509_extensions=v3_ca\\nprompt=no\\n"
-        "[dn]\\nCN=VL Attestation Test CA\\n"
-        "[v3_ca]\\nbasicConstraints=critical,CA:TRUE\\n"
-        "keyUsage=critical,digitalSignature,keyCertSign,cRLSign\\n",
+        "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n"
+        "[dn]\nCN=VL Attestation Test CA\n"
+        "[v3_ca]\nbasicConstraints=critical,CA:TRUE\n"
+        "keyUsage=critical,digitalSignature,keyCertSign,cRLSign\n",
         encoding="utf-8",
     )
     subprocess.run(
@@ -313,8 +313,8 @@ def _make_test_pki(cert_dir: Path):
     csr = cert_dir / "server.csr"
     ext = cert_dir / "server.ext"
     ext.write_text(
-        "subjectAltName=DNS:localhost\\nextendedKeyUsage=serverAuth\\n"
-        "basicConstraints=critical,CA:FALSE\\nkeyUsage=critical,digitalSignature,keyEncipherment\\n",
+        "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n"
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\n",
         encoding="utf-8",
     )
     subprocess.run(
