@@ -245,6 +245,28 @@ from vl.triad import (
 
 __version__ = "0.1.0"
 
+from vl.observer_refinement import (
+    ObserverRefinementCertificate,
+    ObserverRefinementError,
+    PersistedObserverRefinementRef,
+    certify_observer_refinement,
+    observer_refinement_certificate_from_signatures,
+    restore_observer_refinement_certificate,
+)
+from vl.action_refinement import (
+    ActionPolicyProblem,
+    ActionRefinementError,
+    ActionRefinementResult,
+    ActionRefinementStatus,
+    ActionSensor,
+    CallableSensor,
+    PolicyConflict,
+    PolicySynthesis,
+    RefinementStep,
+    optimize_action_refinement,
+    synthesize_action_policy,
+)
+
 __all__ = [
     "AmbiguousBranchError",
     "AmbiguousGuardError",
@@ -464,4 +486,21 @@ __all__ = [
     "verify_path_compute_receipt",
     "PureVirtualLayerEngine",
     "run_pure_vl_multi_substrate_showcase",
+    "ActionPolicyProblem",
+    "ActionRefinementError",
+    "ActionRefinementResult",
+    "ActionRefinementStatus",
+    "ActionSensor",
+    "CallableSensor",
+    "PolicyConflict",
+    "PolicySynthesis",
+    "RefinementStep",
+    "optimize_action_refinement",
+    "synthesize_action_policy",
+    "ObserverRefinementCertificate",
+    "ObserverRefinementError",
+    "PersistedObserverRefinementRef",
+    "certify_observer_refinement",
+    "observer_refinement_certificate_from_signatures",
+    "restore_observer_refinement_certificate",
 ]
