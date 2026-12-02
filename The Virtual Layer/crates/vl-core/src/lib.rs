@@ -2409,6 +2409,12 @@ pub const POLICY_LINEAR_F32_SEPARATE: u32 = 1;
 pub const POLICY_LINEAR_F64_FMA: u32 = 2;
 pub const POLICY_LINEAR_F64_SEPARATE: u32 = 3;
 
+/// Return the C-ABI revision for the ordered policy-linear kernel.
+#[no_mangle]
+pub extern "C" fn vl_policy_linear_f32_abi_version() -> u32 {
+    1
+}
+
 #[inline(never)]
 fn policy_linear_mul_f32_separate(left: f32, right: f32) -> f32 {
     left * right
@@ -2954,6 +2960,11 @@ mod tests {
             ),
             -1
         );
+    }
+
+    #[test]
+    fn test_policy_linear_f32_abi_version_is_stable() {
+        assert_eq!(vl_policy_linear_f32_abi_version(), 1);
     }
 
     #[test]
