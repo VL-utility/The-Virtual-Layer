@@ -3,6 +3,10 @@ name: Python Stage 10 Network Boundary Verification
 on:
   push:
     paths:
+      - "The Virtual Layer/python/vl/attestation.py"
+      - "The Virtual Layer/verifiers/audit_transport.py"
+      - "The Virtual Layer/verifiers/audit_transport.mjs"
+      - "The Virtual Layer/tests/test_transport_execution_attestations.py"
       - "The Virtual Layer/python/vl/net_guard.py"
       - "The Virtual Layer/python/vl/external_bus.py"
       - "The Virtual Layer/python/vl/daemon.py"
@@ -28,7 +32,7 @@ permissions:
 
 jobs:
   phase10:
-    name: Stage 10.1 network-boundary and execution-contract verification
+    name: Stage 10.2 transport-attestation and Stage 10.1 regression verification
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -53,7 +57,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[numeric,dev]"
 
-      - name: Run SSRF, TLS/mTLS, routed federation, and Structural Execution regression suites
+      - name: Run transport attestations, SSRF, TLS/mTLS, routed federation, and Structural Execution regression suites
         working-directory: "The Virtual Layer"
         run: |
           python -W error::RuntimeWarning -W error::SyntaxWarning -m pytest -q \
@@ -61,4 +65,5 @@ jobs:
             tests/test_phase9_stage5_active_lifting.py \
             tests/test_action_refinement.py \
             tests/test_observer_refinement.py \
-            tests/test_structural_execution_contract.py
+            tests/test_structural_execution_contract.py \
+            tests/test_transport_execution_attestations.py
