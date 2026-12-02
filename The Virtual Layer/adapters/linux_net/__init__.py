@@ -512,3 +512,285 @@ def run_unprivileged_l3_router_ttl_hop(
         "sent_ttl": ev.sent_ttl,
         "topology": "ns_tx(10.73.1.2)->ns_router(ip_forward=1)->ns_rx(10.73.2.2)",
     }
+
+
+def _generate_federated_netns_tls_certs(cert_dir: str, openssl_bin: str) -> dict[str, str]:
+    """Generate an ephemeral test CA + SAN-pinned server certs for routed netns IPs using `openssl`."""
+    from pathlib import Path
+
+    cdir = Path(cert_dir)
+    ca_key = cdir / "ca.key"
+    ca_crt = cdir / "ca.crt"
+    ca_ext = cdir / "ca.cnf"
+    ca_ext.write_text(
+        "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n"
+        "[dn]\nCN=VL-Federated-Test-CA\n"
+        "[v3_ca]\nbasicConstraints=critical,CA:TRUE\n"
+        "keyUsage=critical,digitalSignature,keyCertSign,cRLSign\n"
+        "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always,issuer\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            openssl_bin,
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(ca_key),
+            "-out",
+            str(ca_crt),
+            "-days",
+            "2",
+            "-config",
+            str(ca_ext),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+    out: dict[str, str] = {"ca_crt": str(ca_crt)}
+    for name, ip_addr in (("transit", "10.74.1.1"), ("core", "10.74.2.2")):
+        key_p = cdir / f"{name}.key"
+        csr_p = cdir / f"{name}.csr"
+        crt_p = cdir / f"{name}.crt"
+        ext_p = cdir / f"{name}.ext"
+        ext_p.write_text(
+            f"subjectAltName=IP:{ip_addr}\nextendedKeyUsage=serverAuth\n"
+            "basicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature,keyEncipherment\n"
+            "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [
+                openssl_bin,
+                "req",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                str(key_p),
+                "-out",
+                str(csr_p),
+                "-subj",
+                f"/CN={ip_addr}",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        subprocess.run(
+            [
+                openssl_bin,
+                "x509",
+                "-req",
+                "-in",
+                str(csr_p),
+                "-CA",
+                str(ca_crt),
+                "-CAkey",
+                str(ca_key),
+                "-CAcreateserial",
+                "-out",
+                str(crt_p),
+                "-days",
+                "2",
+                "-extfile",
+                str(ext_p),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        out[f"{name}_key"] = str(key_p)
+        out[f"{name}_crt"] = str(crt_p)
+    return out
+
+
+def run_federated_netns_tls_path_compute(
+    *,
+    shard_bytes: int = 2 * 1024 * 1024,
+    max_local_bytes: int = 32_768,
+    wan_delay_ms: int = 2,
+) -> dict[str, Any]:
+    r"""Execute a real 3-namespace routed WAN-like authenticated HTTPS/TLS federation test:
+    `ns_edge(10.74.1.2/24) -> ns_transit(10.74.1.1/24 | 10.74.2.1/24, ip_forward=1) -> ns_core(10.74.2.2/24)`.
+
+    Runs real TLS + Bearer-token-authenticated `VLDaemonHTTPServer` peers in distinct routed L3
+    subnets/namespaces, proves fail-closed refusal on untrusted TLS & missing/wrong Bearer tokens,
+    performs cross-subnet `PeerDaemonSpaceMount` window reads, and executes 2-hop `ActivePathComputeFabric`
+    reductions (`word_xor_checksum` + `stream_vision_reduce`) over `2 * shard_bytes` under strict
+    `max_local_bytes` local RAM ceilings.
+    """
+    if sys.platform != "linux":
+        raise LinuxNetRefusedError("Multi-namespace routed TLS federation requires Linux.")
+    if isinstance(shard_bytes, bool) or not isinstance(shard_bytes, int) or shard_bytes < 4096:
+        raise ValueError("shard_bytes must be an integer >= 4096.")
+    if isinstance(max_local_bytes, bool) or not isinstance(max_local_bytes, int) or max_local_bytes < 4096:
+        raise ValueError("max_local_bytes must be an integer >= 4096.")
+    if isinstance(wan_delay_ms, bool) or not isinstance(wan_delay_ms, int) or not (0 <= wan_delay_ms <= 200):
+        raise ValueError("wan_delay_ms must be an integer in 0..200.")
+
+    unshare_bin = shutil.which("unshare")
+    nsenter_bin = shutil.which("nsenter")
+    ip_bin = shutil.which("ip")
+    openssl_bin = shutil.which("openssl")
+    if not unshare_bin or not nsenter_bin or not ip_bin or not openssl_bin:
+        raise LinuxNetRefusedError("unshare, nsenter, ip, or openssl binary missing.")
+
+    import json as _json
+    from pathlib import Path
+    import tempfile
+
+    ws_root = str(Path(__file__).resolve().parents[2])
+    py_path = f"{ws_root}/python:{ws_root}"
+
+    with tempfile.TemporaryDirectory(prefix="vl_fed_netns_") as tmpd:
+        certs = _generate_federated_netns_tls_certs(tmpd, openssl_bin)
+        tok_transit = "vl-fed-transit-token-73a"
+        tok_core = "vl-fed-core-token-73b"
+
+        peer_script = Path(tmpd) / "run_peer.py"
+        peer_script.write_text(
+            "import pathlib, sys, time\n"
+            f"sys.path.insert(0, {ws_root!r} + '/python')\n"
+            f"sys.path.insert(0, {ws_root!r})\n"
+            "from vl.daemon import VLDaemonHTTPServer, VLDaemonRuntime\n"
+            "from vl.external_bus import ProceduralExternalSpaceMount\n"
+            "host, port, data_dir, space_id, shard_b, max_lb, tok, crt, key, ready_file = sys.argv[1:11]\n"
+            "rt = VLDaemonRuntime(data_dir, max_external_local_bytes=int(max_lb), allowed_external_hosts=(host, '10.74.1.1', '10.74.2.2'))\n"
+            "rt.external_bus.mount(ProceduralExternalSpaceMount(space_id, total_bytes=int(shard_b), stride_header=True, stride_step=19))\n"
+            "srv = VLDaemonHTTPServer(rt, host=host, port=int(port), auth_token=tok, ssl_certfile=crt, ssl_keyfile=key)\n"
+            "url = srv.start_background()\n"
+            "pathlib.Path(ready_file).write_text(url, encoding='utf-8')\n"
+            "stop_file = pathlib.Path(ready_file + '.stop')\n"
+            "t_end = time.time() + 25.0\n"
+            "while time.time() < t_end and not stop_file.exists():\n"
+            "    time.sleep(0.05)\n"
+            "srv.stop()\n",
+            encoding="utf-8",
+        )
+
+        coord_script = Path(tmpd) / "run_coord.py"
+        coord_script.write_text(
+            "import json, pathlib, struct, sys, time\n"
+            f"sys.path.insert(0, {ws_root!r} + '/python')\n"
+            f"sys.path.insert(0, {ws_root!r})\n"
+            "from vl.authority import AuthorityRefusedError\n"
+            "from vl.daemon import VLDaemonClient\n"
+            "from vl.external_bus import ActivePathComputeFabric, ExternalMemoryBus, PeerDaemonSpaceMount, ProceduralExternalSpaceMount\n"
+            "ca_crt, tok_t, tok_c, shard_b, max_lb, netem_ok = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), sys.argv[6] == '1'\n"
+            "url_t = 'https://10.74.1.1:18441'\n"
+            "url_c = 'https://10.74.2.2:18442'\n"
+            "# 1. Fail-closed untrusted CA TLS check\n"
+            "untrusted_tls_refused = False\n"
+            "try:\n"
+            "    VLDaemonClient(url_c, auth_token=tok_c, timeout_seconds=5.0).status()\n"
+            "except AuthorityRefusedError:\n"
+            "    untrusted_tls_refused = True\n"
+            "# 2. Fail-closed unauthenticated & wrong-token check over verified TLS\n"
+            "unauth_refused = False\n"
+            "try:\n"
+            "    VLDaemonClient(url_c, ca_file=ca_crt, timeout_seconds=5.0).status()\n"
+            "except AuthorityRefusedError:\n"
+            "    unauth_refused = True\n"
+            "wrong_tok_refused = False\n"
+            "try:\n"
+            "    VLDaemonClient(url_c, auth_token='wrong-token', ca_file=ca_crt, timeout_seconds=5.0).status()\n"
+            "except AuthorityRefusedError:\n"
+            "    wrong_tok_refused = True\n"
+            "# 3. Verified TLS + Auth cross-subnet PeerDaemonSpaceMount bounded read\n"
+            "bus = ExternalMemoryBus(max_local_bytes=max_lb)\n"
+            "bus.mount(PeerDaemonSpaceMount('fed-core', url_c, 'shard-core', allowed_hosts=('10.74.2.2',), auth_token=tok_c, ca_file=ca_crt, timeout_seconds=10.0))\n"
+            "win_raw, win_rcpt = bus.read_window('fed-core', 1024, 1024)\n"
+            "ref_space = ProceduralExternalSpaceMount('ref', total_bytes=shard_b, stride_header=True, stride_step=19)\n"
+            "window_exact = (win_raw == ref_space.read_raw_window(1024, 1024))\n"
+            "# 4. Authenticated 2-hop HTTPS ActivePathComputeFabric across routed subnets (ns_edge -> ns_transit -> ns_core)\n"
+            "fabric = ActivePathComputeFabric(bus, allowed_peer_hosts=('10.74.1.1', '10.74.2.2'), ca_file=ca_crt, timeout_seconds=20.0)\n"
+            "xor_res = fabric.execute_pipeline([\n"
+            "    {'hop_id': 'fed-transit-xor', 'peer_url': url_t, 'auth_token': tok_t, 'stage': {'op': 'word_xor_checksum', 'space_id': 'shard-transit', 'chunk_bytes': 16384}},\n"
+            "    {'hop_id': 'fed-core-xor', 'peer_url': url_c, 'auth_token': tok_c, 'stage': {'op': 'word_xor_checksum', 'space_id': 'shard-core', 'chunk_bytes': 16384}},\n"
+            "], pipeline_id='m10-fed-tls-xor')\n"
+            "# Exact single-shot oracle: identical 2 shards XOR with themselves => xor_u64 == 0, byte_sum == 2 * single!\n"
+            "xor_oracle_exact = (xor_res['output']['xor_u64'] == 0 and xor_res['output']['bytes_folded'] == 2 * shard_b)\n"
+            "vis_res = fabric.execute_pipeline([\n"
+            "    {'hop_id': 'fed-transit-vis', 'peer_url': url_t, 'auth_token': tok_t, 'stage': {'op': 'stream_vision_reduce', 'space_id': 'shard-transit', 'chunk_bytes': 16384, 'window_size': 512}},\n"
+            "    {'hop_id': 'fed-core-vis', 'peer_url': url_c, 'auth_token': tok_c, 'stage': {'op': 'stream_vision_reduce', 'space_id': 'shard-core', 'chunk_bytes': 16384, 'window_size': 512}},\n"
+            "], pipeline_id='m10-fed-tls-vis')\n"
+            "print(json.dumps({\n"
+            "    'local_peak_resident_bytes': bus.peak_resident_bytes,\n"
+            "    'tc_netem_applied': netem_ok,\n"
+            "    'topology': 'ns_edge(10.74.1.2)->ns_transit(https://10.74.1.1:18441,ip_forward=1)->ns_core(https://10.74.2.2:18442)',\n"
+            "    'unauth_refused': unauth_refused,\n"
+            "    'untrusted_tls_refused': untrusted_tls_refused,\n"
+            "    'vision_local_byte_ratio': vis_res['verification']['local_byte_ratio'],\n"
+            "    'vision_receipt': vis_res['receipt'],\n"
+            "    'window_exact': window_exact,\n"
+            "    'wrong_tok_refused': wrong_tok_refused,\n"
+            "    'xor_local_byte_ratio': xor_res['verification']['local_byte_ratio'],\n"
+            "    'xor_oracle_exact': xor_oracle_exact,\n"
+            "    'xor_receipt': xor_res['receipt'],\n"
+            "}))\n",
+            encoding="utf-8",
+        )
+
+        ready_t = f"{tmpd}/transit.ready"
+        ready_c = f"{tmpd}/core.ready"
+        script = (
+            "set -euo pipefail\n"
+            f"export PYTHONPATH={py_path!r}\n"
+            "unshare -n sleep 30 &\n"
+            "PID_T=$!\n"
+            "unshare -n sleep 30 &\n"
+            "PID_C=$!\n"
+            f"trap 'touch {ready_t}.stop {ready_c}.stop 2>/dev/null || true; kill $PID_T $PID_C 2>/dev/null || true' EXIT\n"
+            "sleep 0.12\n"
+            "ip link add v_edge type veth peer name v_r0\n"
+            "ip link add v_r1 type veth peer name v_core\n"
+            "ip link set v_r0 netns $PID_T\n"
+            "ip link set v_r1 netns $PID_T\n"
+            "ip link set v_core netns $PID_C\n"
+            "ip link set lo up\n"
+            "ip link set v_edge up\n"
+            "ip addr add 10.74.1.2/24 dev v_edge\n"
+            "ip route add default via 10.74.1.1\n"
+            "nsenter -t $PID_T -n bash -c '"
+            "ip link set lo up && ip link set v_r0 up && ip link set v_r1 up && "
+            "ip addr add 10.74.1.1/24 dev v_r0 && ip addr add 10.74.2.1/24 dev v_r1 && "
+            "sysctl -q -w net.ipv4.ip_forward=1'\n"
+            "NETEM_OK=0\n"
+            f"if [ {int(wan_delay_ms)} -gt 0 ]; then "
+            f"nsenter -t $PID_T -n tc qdisc add dev v_r1 root netem delay {int(wan_delay_ms)}ms 2>/dev/null && NETEM_OK=1 || true; "
+            "fi\n"
+            "nsenter -t $PID_C -n bash -c '"
+            "ip link set lo up && ip link set v_core up && "
+            "ip addr add 10.74.2.2/24 dev v_core && ip route add default via 10.74.2.1'\n"
+            f"nsenter -t $PID_T -n {sys.executable} {peer_script} 10.74.1.1 18441 {tmpd}/d_t shard-transit {shard_bytes} {max_local_bytes} {tok_transit} {certs['transit_crt']} {certs['transit_key']} {ready_t} &\n"
+            "PID_PT=$!\n"
+            f"nsenter -t $PID_C -n {sys.executable} {peer_script} 10.74.2.2 18442 {tmpd}/d_c shard-core {shard_bytes} {max_local_bytes} {tok_core} {certs['core_crt']} {certs['core_key']} {ready_c} &\n"
+            "PID_PC=$!\n"
+            f"for i in $(seq 1 80); do [ -f {ready_t} ] && [ -f {ready_c} ] && break; sleep 0.05; done\n"
+            f"{sys.executable} {coord_script} {certs['ca_crt']} {tok_transit} {tok_core} {shard_bytes} {max_local_bytes} $NETEM_OK\n"
+            f"touch {ready_t}.stop {ready_c}.stop\n"
+            "wait $PID_PT $PID_PC 2>/dev/null || true\n"
+        )
+        proc = subprocess.run(
+            [unshare_bin, "-U", "-n", "-r", "bash", "-c", script],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=35,
+        )
+        if proc.returncode != 0:
+            raise LinuxNetRefusedError(
+                f"Federated netns TLS path compute failed (rc={proc.returncode}): "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        return _json.loads(proc.stdout.strip().splitlines()[-1])
