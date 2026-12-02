@@ -110,3 +110,23 @@ python -W error::RuntimeWarning -W error::SyntaxWarning -m pytest -v
 # 5. (Linux / WSL2) Run C11 RV32IM lifter & QEMU i386 Multiboot bare-metal tests
 make -C adapters/rv32_boot clean test boot-test
 ```
+
+## Finite observer-refinement evidence
+
+The `vl.observer_refinement` module records finite, replayable evidence that a refined sensor signature factors through an existing observer signature. A certificate binds the captured state identifiers, sensor names, coarse and refined readings, observed factor map, and canonical digest. It can be persisted by content address in `DiskPageSpace` and restored after process restart. Its claim is deliberately finite: it establishes the factorization on the recorded state set, not on unseen states or an unrestricted state space. See [FINITE_OBSERVER_REFINEMENT.md](docs/FINITE_OBSERVER_REFINEMENT.md).
+
+## Cost-bounded action-observer refinement
+
+The `vl.action_refinement` module finds a minimum-cost subset of candidate sensors that makes each observed information fiber admit a common safe action. Search branches over inclusion-minimal action-conflict cores and uses exact rational costs. Sensor readings are cached during search and reused to construct the accompanying observer-refinement certificate. `OPTIMAL` and `INFEASIBLE` are returned only after complete search within the supplied catalogue and budget; a node limit yields `UNKNOWN` or `FEASIBLE_UNPROVEN`, never an unsupported optimality claim. See [EXACT_ACTION_REFINEMENT.md](docs/EXACT_ACTION_REFINEMENT.md).
+
+## Bounded causal model-state access
+
+Restored causal tensors are stored as immutable 4 KiB content-addressed pages. A bounded range read fetches only pages intersecting the requested interval and verifies those pages; chunk iteration streams through bounded working memory, while full-tensor SHA-256 verification is a separate incremental operation. This keeps large model state external to local working memory without weakening integrity checks on pages actually read. See [BOUNDED_CAUSAL_STATE_ACCESS.md](docs/BOUNDED_CAUSAL_STATE_ACCESS.md).
+
+## Import-free WebAssembly Rule 90 navigation
+
+`vl_wasm_rule90_navigate_u8` advances a periodic binary ring in place using the characteristic-two Frobenius identity. Its work is proportional to `popcount(steps) * n_cells`, with a maximum ring size of 65,536 cells. It validates the complete input before mutation and uses a separate fixed work buffer, preserving the existing SHA-256 output and VLKC capsule scratch regions. The module remains import-free; Rust tests and the deterministic Node audit compare it against a stepwise reference. See [WASM_RULE90.md](docs/WASM_RULE90.md).
+
+## Ordered floating-point accumulation policy
+
+The native `vl_policy_linear_f32` C ABI is versioned by `vl_policy_linear_f32_abi_version` and exposes four explicit accumulation policies: F32 fused multiply-add, F32 separately rounded multiply/add, F64 fused multiply-add, and F64 separately rounded multiply/add. Every policy processes features in increasing index order and rounds the final result to F32. The kernel refuses unsupported modes, invalid dimensions or pointer spans, output/input aliasing, and non-finite operands or intermediates. These are distinct floating-point execution policies, not claims of exact-rational accumulation.
