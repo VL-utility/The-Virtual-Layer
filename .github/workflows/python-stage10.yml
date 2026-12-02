@@ -4,6 +4,8 @@ on:
   push:
     paths:
       - "The Virtual Layer/python/vl/attestation.py"
+      - "The Virtual Layer/python/vl/attestation_identity.py"
+      - "The Virtual Layer/tests/test_transport_execution_protocol.py"
       - "The Virtual Layer/verifiers/audit_transport.py"
       - "The Virtual Layer/verifiers/audit_transport.mjs"
       - "The Virtual Layer/tests/test_transport_execution_attestations.py"
