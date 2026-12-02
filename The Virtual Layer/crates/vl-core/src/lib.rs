@@ -2393,6 +2393,234 @@ pub unsafe extern "C" fn vl_rho_atlas_build_i32(
 }
 
 // ============================================================================
+// ============================================================================
+// 9. Ordered F32 Linear Accumulation Policy Kernel
+// ============================================================================
+
+/// Scalar ordered accumulation modes accepted by `vl_policy_linear_f32`.
+///
+/// - 0: binary32 fused multiply-add, rounded once per feature.
+/// - 1: binary32 separately rounded multiply then add.
+/// - 2: binary64 fused multiply-add, rounded once per feature.
+/// - 3: binary64 separately rounded multiply then add.
+/// Exact-rational accumulation is intentionally not offered by this native kernel.
+pub const POLICY_LINEAR_F32_FMA: u32 = 0;
+pub const POLICY_LINEAR_F32_SEPARATE: u32 = 1;
+pub const POLICY_LINEAR_F64_FMA: u32 = 2;
+pub const POLICY_LINEAR_F64_SEPARATE: u32 = 3;
+
+#[inline(never)]
+fn policy_linear_mul_f32_separate(left: f32, right: f32) -> f32 {
+    left * right
+}
+
+#[inline(never)]
+fn policy_linear_add_f32_separate(left: f32, right: f32) -> f32 {
+    left + right
+}
+
+#[inline(never)]
+fn policy_linear_mul_f64_separate(left: f64, right: f64) -> f64 {
+    left * right
+}
+
+#[inline(never)]
+fn policy_linear_add_f64_separate(left: f64, right: f64) -> f64 {
+    left + right
+}
+
+/// Ordered row-major F32 linear reference kernel over already decoded slices.
+///
+/// Returns:
+/// - 0 on success;
+/// - -1 for unsupported dimensions or slice lengths;
+/// - -2 for non-finite operands, intermediate values, or outputs;
+/// - -3 for an unsupported accumulation mode.
+///
+/// `bias=None` initializes each row accumulator to positive zero. Products
+/// are traversed in increasing feature index; no reduction tree or reassociation
+/// is performed. The result is always rounded to F32 when written to `out`.
+fn policy_linear_f32_scalar(
+    mode: u32,
+    rows: usize,
+    cols: usize,
+    input: &[f32],
+    weights: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) -> i32 {
+    if mode > POLICY_LINEAR_F64_SEPARATE {
+        return -3;
+    }
+    if rows == 0 || cols == 0 {
+        return -1;
+    }
+    let Some(weight_len) = rows.checked_mul(cols) else {
+        return -1;
+    };
+    if input.len() != cols || weights.len() != weight_len || out.len() != rows {
+        return -1;
+    }
+    if let Some(values) = bias {
+        if values.len() != rows {
+            return -1;
+        }
+        if values.iter().any(|value| !value.is_finite()) {
+            return -2;
+        }
+    }
+    if input.iter().any(|value| !value.is_finite())
+        || weights.iter().any(|value| !value.is_finite())
+    {
+        return -2;
+    }
+
+    for row in 0..rows {
+        let row_weights = &weights[row * cols..(row + 1) * cols];
+        let initial = bias.map_or(0.0_f32, |values| values[row]);
+        let result = match mode {
+            POLICY_LINEAR_F32_FMA => {
+                let mut accumulator = initial;
+                for col in 0..cols {
+                    accumulator = accumulator.mul_add(input[col], row_weights[col]);
+                    if !accumulator.is_finite() {
+                        return -2;
+                    }
+                }
+                accumulator
+            }
+            POLICY_LINEAR_F32_SEPARATE => {
+                let mut accumulator = initial;
+                for col in 0..cols {
+                    let product =
+                        policy_linear_mul_f32_separate(input[col], row_weights[col]);
+                    if !product.is_finite() {
+                        return -2;
+                    }
+                    accumulator = policy_linear_add_f32_separate(accumulator, product);
+                    if !accumulator.is_finite() {
+                        return -2;
+                    }
+                }
+                accumulator
+            }
+            POLICY_LINEAR_F64_FMA => {
+                let mut accumulator = initial as f64;
+                for col in 0..cols {
+                    accumulator = accumulator.mul_add(
+                        input[col] as f64,
+                        row_weights[col] as f64,
+                    );
+                    if !accumulator.is_finite() {
+                        return -2;
+                    }
+                }
+                let output = accumulator as f32;
+                if !output.is_finite() {
+                    return -2;
+                }
+                output
+            }
+            POLICY_LINEAR_F64_SEPARATE => {
+                let mut accumulator = initial as f64;
+                for col in 0..cols {
+                    let product = policy_linear_mul_f64_separate(
+                        input[col] as f64,
+                        row_weights[col] as f64,
+                    );
+                    if !product.is_finite() {
+                        return -2;
+                    }
+                    accumulator = policy_linear_add_f64_separate(accumulator, product);
+                    if !accumulator.is_finite() {
+                        return -2;
+                    }
+                }
+                let output = accumulator as f32;
+                if !output.is_finite() {
+                    return -2;
+                }
+                output
+            }
+            _ => return -3,
+        };
+        if !result.is_finite() {
+            return -2;
+        }
+        out[row] = if result == 0.0 { 0.0 } else { result };
+    }
+    0
+}
+
+/// Execute a scalar, row-major F32 linear operation under a declared accumulation mode.
+///
+/// `input_ptr` must reference `cols` aligned finite F32 values, `weights_ptr`
+/// must reference `rows * cols` aligned finite row-major F32 values, and
+/// `out_ptr` must reference `rows` writable aligned F32 values. `bias_ptr`
+/// may be null; otherwise it must reference `rows` aligned finite F32 values.
+/// The output must not overlap any input. Read-only input ranges may overlap.
+///
+/// # Safety
+///
+/// Every non-null pointer must remain valid for its documented length for the
+/// duration of the call. All pointer spans must be correctly aligned and must
+/// not wrap the address space.
+#[no_mangle]
+pub unsafe extern "C" fn vl_policy_linear_f32(
+    mode: u32,
+    rows: usize,
+    cols: usize,
+    input_ptr: *const f32,
+    weights_ptr: *const f32,
+    bias_ptr: *const f32,
+    out_ptr: *mut f32,
+) -> i32 {
+    if mode > POLICY_LINEAR_F64_SEPARATE || rows == 0 || cols == 0 {
+        return if mode > POLICY_LINEAR_F64_SEPARATE { -3 } else { -1 };
+    }
+    let Some(weight_len) = rows.checked_mul(cols) else {
+        return -1;
+    };
+    let (
+        Some((input_addr, input_bytes)),
+        Some((weights_addr, weights_bytes)),
+        Some((out_addr, out_bytes)),
+    ) = (
+        valid_slice_span(input_ptr, cols),
+        valid_slice_span(weights_ptr, weight_len),
+        valid_slice_span(out_ptr as *const f32, rows),
+    )
+    else {
+        return -1;
+    };
+    let bias_span = if bias_ptr.is_null() {
+        None
+    } else {
+        let Some(span) = valid_slice_span(bias_ptr, rows) else {
+            return -1;
+        };
+        Some(span)
+    };
+    if ranges_overlap(out_addr, out_bytes, input_addr, input_bytes)
+        || ranges_overlap(out_addr, out_bytes, weights_addr, weights_bytes)
+        || bias_span.map_or(false, |(bias_addr, bias_bytes)| {
+            ranges_overlap(out_addr, out_bytes, bias_addr, bias_bytes)
+        })
+    {
+        return -1;
+    }
+
+    let input = slice::from_raw_parts(input_ptr, cols);
+    let weights = slice::from_raw_parts(weights_ptr, weight_len);
+    let bias = if bias_ptr.is_null() {
+        None
+    } else {
+        Some(slice::from_raw_parts(bias_ptr, rows))
+    };
+    let out = slice::from_raw_parts_mut(out_ptr, rows);
+    policy_linear_f32_scalar(mode, rows, cols, input, weights, bias, out)
+}
+
 // Unit Tests
 // ============================================================================
 
@@ -2632,6 +2860,159 @@ mod tests {
             )
         };
         assert_eq!(rc_bad_id, -2);
+    }
+
+    #[test]
+    fn test_policy_linear_f32_fma_and_separate_midpoint_divergence() {
+        let input = [1.0_f32 + f32::EPSILON];
+        let weights = [1.0_f32 - (f32::EPSILON * 0.5)];
+        let bias = [-1.0_f32];
+        let mut fused = [0.0_f32];
+        let mut separate = [0.0_f32];
+        assert_eq!(
+            policy_linear_f32_scalar(
+                POLICY_LINEAR_F32_FMA, 1, 1, &input, &weights, Some(&bias), &mut fused
+            ),
+            0
+        );
+        assert_eq!(
+            policy_linear_f32_scalar(
+                POLICY_LINEAR_F32_SEPARATE, 1, 1, &input, &weights, Some(&bias), &mut separate
+            ),
+            0
+        );
+        let exact_f64 = (input[0] as f64) * (weights[0] as f64) - 1.0_f64;
+        assert_eq!(fused[0].to_bits(), (exact_f64 as f32).to_bits());
+        assert_eq!(separate[0].to_bits(), 0.0_f32.to_bits());
+        assert_ne!(fused[0].to_bits(), separate[0].to_bits());
+    }
+
+    #[test]
+    fn test_policy_linear_f32_preserves_provided_feature_order() {
+        let input = [1.0_f32, 1.0_f32, 1.0_f32];
+        let weights = [1.0_f32, -1.0_f32, 2.0_f32.powi(-24)];
+        let mut first_order = [0.0_f32];
+        let mut second_order = [0.0_f32];
+        assert_eq!(
+            policy_linear_f32_scalar(
+                POLICY_LINEAR_F32_FMA, 1, 3, &input, &weights, None, &mut first_order
+            ),
+            0
+        );
+        let permuted = [1.0_f32, 2.0_f32.powi(-24), -1.0_f32];
+        assert_eq!(
+            policy_linear_f32_scalar(
+                POLICY_LINEAR_F32_FMA, 1, 3, &input, &permuted, None, &mut second_order
+            ),
+            0
+        );
+        assert_eq!(first_order[0], 2.0_f32.powi(-24));
+        assert_eq!(second_order[0], 0.0_f32);
+    }
+
+    #[test]
+    fn test_policy_linear_f64_accumulator_and_no_bias() {
+        let input = [1.0_f32, 2.0_f32];
+        let weights = [1.0_f32, -1.0_f32];
+        let mut fused = [0.0_f32];
+        let mut separate = [0.0_f32];
+        assert_eq!(
+            policy_linear_f32_scalar(
+                POLICY_LINEAR_F64_FMA, 1, 2, &input, &weights, None, &mut fused
+            ),
+            0
+        );
+        assert_eq!(
+            policy_linear_f32_scalar(
+                POLICY_LINEAR_F64_SEPARATE, 1, 2, &input, &weights, None, &mut separate
+            ),
+            0
+        );
+        assert_eq!(fused[0], -1.0);
+        assert_eq!(separate[0], -1.0);
+    }
+
+    #[test]
+    fn test_policy_linear_f32_refuses_non_finite_and_unsupported_policy() {
+        let input = [f32::NAN];
+        let weights = [1.0_f32];
+        let mut out = [0.0_f32];
+        assert_eq!(
+            policy_linear_f32_scalar(
+                POLICY_LINEAR_F32_FMA, 1, 1, &input, &weights, None, &mut out
+            ),
+            -2
+        );
+        let input_ok = [1.0_f32];
+        assert_eq!(
+            policy_linear_f32_scalar(99, 1, 1, &input_ok, &weights, None, &mut out),
+            -3
+        );
+        assert_eq!(
+            policy_linear_f32_scalar(
+                POLICY_LINEAR_F32_FMA, 1, 1, &input_ok, &weights, Some(&[]), &mut out
+            ),
+            -1
+        );
+    }
+
+    #[test]
+    fn test_policy_linear_f32_c_abi_validates_pointers_and_aliasing() {
+        let input = [1.0_f32];
+        let weights = [2.0_f32];
+        let mut out = [0.0_f32];
+        let rc = unsafe {
+            vl_policy_linear_f32(
+                POLICY_LINEAR_F32_FMA,
+                1,
+                1,
+                input.as_ptr(),
+                weights.as_ptr(),
+                core::ptr::null(),
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(out, [2.0_f32]);
+
+        let rc_null = unsafe {
+            vl_policy_linear_f32(
+                POLICY_LINEAR_F32_FMA,
+                1,
+                1,
+                core::ptr::null(),
+                weights.as_ptr(),
+                core::ptr::null(),
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc_null, -1);
+
+        let rc_alias = unsafe {
+            vl_policy_linear_f32(
+                POLICY_LINEAR_F32_FMA,
+                1,
+                1,
+                input.as_ptr(),
+                weights.as_ptr(),
+                core::ptr::null(),
+                input.as_ptr() as *mut f32,
+            )
+        };
+        assert_eq!(rc_alias, -1);
+
+        let rc_bad_mode = unsafe {
+            vl_policy_linear_f32(
+                99,
+                1,
+                1,
+                input.as_ptr(),
+                weights.as_ptr(),
+                core::ptr::null(),
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc_bad_mode, -3);
     }
 
     #[test]
