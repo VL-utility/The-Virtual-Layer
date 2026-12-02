@@ -19,6 +19,8 @@ on:
       - ".github/workflows/python-stage10.yml"
   pull_request:
     paths:
+      - "The Virtual Layer/python/vl/attestation_identity.py"
+      - "The Virtual Layer/tests/test_transport_execution_protocol.py"
       - "The Virtual Layer/python/vl/attestation.py"
       - "The Virtual Layer/verifiers/audit_transport.py"
       - "The Virtual Layer/verifiers/audit_transport.mjs"
@@ -38,7 +40,7 @@ permissions:
 
 jobs:
   phase10:
-    name: Stage 10.2 transport-attestation and Stage 10.1 regression verification
+    name: Stage 10.3 live execution attestation and Stage 10.1/10.2 regression verification
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -63,7 +65,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[numeric,dev]"
 
-      - name: Run transport attestations, SSRF, TLS/mTLS, routed federation, and Structural Execution regression suites
+      - name: Run live attested daemon hops, transport attestations, SSRF, TLS/mTLS, routed federation, and Structural Execution regression suites
         working-directory: "The Virtual Layer"
         run: |
           python -W error::RuntimeWarning -W error::SyntaxWarning -m pytest -q \
@@ -72,4 +74,5 @@ jobs:
             tests/test_action_refinement.py \
             tests/test_observer_refinement.py \
             tests/test_structural_execution_contract.py \
-            tests/test_transport_execution_attestations.py
+            tests/test_transport_execution_attestations.py \\
+            tests/test_transport_execution_protocol.py
