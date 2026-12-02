@@ -267,6 +267,16 @@ from vl.action_refinement import (
     synthesize_action_policy,
 )
 
+from vl.execution_contract import (
+    STRUCTURAL_EXECUTION_INPUT_SCHEMA,
+    STRUCTURAL_EXECUTION_SCHEMA,
+    StructuralExecutionError,
+    compose_structural_execution,
+    record_structural_execution_refusal,
+    structural_execution_path_input,
+    verify_structural_execution_receipt,
+)
+
 __all__ = [
     "AmbiguousBranchError",
     "AmbiguousGuardError",
@@ -503,4 +513,11 @@ __all__ = [
     "certify_observer_refinement",
     "observer_refinement_certificate_from_signatures",
     "restore_observer_refinement_certificate",
+    "STRUCTURAL_EXECUTION_INPUT_SCHEMA",
+    "STRUCTURAL_EXECUTION_SCHEMA",
+    "StructuralExecutionError",
+    "compose_structural_execution",
+    "record_structural_execution_refusal",
+    "structural_execution_path_input",
+    "verify_structural_execution_receipt",
 ]

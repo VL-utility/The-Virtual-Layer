@@ -2609,6 +2609,334 @@ export function auditPathComputeReceipt(bundle) {
   };
 }
 
+
+export function auditStructuralExecutionReceipt(bundle) {
+  const schema = "vl.structural-execution-receipt.v1";
+  const expectedKeys = [
+    "schema",
+    "execution_id",
+    "observation",
+    "observer",
+    "refinement",
+    "capsule",
+    "path",
+    "outcome",
+    "parent_receipt_digest",
+    "receipt_digest",
+  ];
+  if (!hasExactKeysJs(bundle, expectedKeys)) {
+    throw new AuditError("StructuralExecution receipt missing or unexpected top-level keys");
+  }
+  if (bundle.schema !== schema) throw new AuditError("Invalid StructuralExecution receipt schema");
+  if (typeof bundle.execution_id !== "string" || !bundle.execution_id.trim()) {
+    throw new AuditError("StructuralExecution execution_id must be non-empty string");
+  }
+  const declDg = requireSha256HexJs(bundle.receipt_digest, "receipt_digest");
+  if (bundle.parent_receipt_digest !== null) {
+    requireSha256HexJs(bundle.parent_receipt_digest, "parent_receipt_digest");
+  }
+  const body = { ...bundle };
+  delete body.receipt_digest;
+  const expDg = domainDigest(schema, body);
+  if (declDg !== expDg) throw new AuditError("StructuralExecution receipt_digest mismatch");
+
+  const obs = bundle.observation;
+  if (!hasExactKeysJs(obs, ["schema", "digest", "unit_ids", "source_ref"])) {
+    throw new AuditError("StructuralExecution observation reference fields are invalid");
+  }
+  if (obs.schema !== "vl.structural-observation.v1") {
+    throw new AuditError("StructuralExecution observation schema mismatch");
+  }
+  const obsDg = requireSha256HexJs(obs.digest, "observation.digest");
+  if (!Array.isArray(obs.unit_ids) || obs.unit_ids.some((x) => typeof x !== "string" || !x)) {
+    throw new AuditError("StructuralExecution observation unit_ids must be non-empty strings");
+  }
+  if (new Set(obs.unit_ids).size !== obs.unit_ids.length) {
+    throw new AuditError("StructuralExecution observation unit_ids must be unique");
+  }
+  const sourceRef = obs.source_ref;
+  const sourceKeys = [
+    "schema", "digest", "content_digest", "adapter", "source_id", "revision",
+    "scope", "locator", "byte_start", "byte_end",
+  ];
+  if (!hasExactKeysJs(sourceRef, sourceKeys) || sourceRef.schema !== "vl.source-ref.v1") {
+    throw new AuditError("StructuralExecution source reference is malformed");
+  }
+  const sourceRefDg = requireSha256HexJs(sourceRef.digest, "source_ref.digest");
+  const sourceContentDg = requireSha256HexJs(sourceRef.content_digest, "source_ref.content_digest");
+  for (const key of ["adapter", "source_id", "revision", "scope", "locator"]) {
+    if (typeof sourceRef[key] !== "string" || !sourceRef[key].trim()) {
+      throw new AuditError("source_ref." + key + " must be a non-empty string");
+    }
+  }
+  const sourceRefBody = {
+    adapter: sourceRef.adapter,
+    byte_end: sourceRef.byte_end,
+    byte_start: sourceRef.byte_start,
+    digest: sourceContentDg,
+    locator: sourceRef.locator,
+    revision: sourceRef.revision,
+    scope: sourceRef.scope,
+    source_id: sourceRef.source_id,
+  };
+  if (sourceRef.digest !== domainDigest("vl.source-ref.v1", sourceRefBody)) {
+    throw new AuditError("StructuralExecution source_ref digest mismatch");
+  }
+  // The adapter participates in the canonical source-ref payload. Older structural
+  // execution receipts do not surface it, so reconstruct it from the original
+  // SourceEvidenceRef digest contract below when it is present.
+  const start = sourceRef.byte_start;
+  const end = sourceRef.byte_end;
+  if ((start === null) !== (end === null)) {
+    throw new AuditError("source_ref byte_start/byte_end must be set together");
+  }
+  if (start !== null) {
+    if (typeof start !== "number" || !Number.isSafeInteger(start) || start < 0) {
+      throw new AuditError("source_ref.byte_start must be a non-negative safe integer");
+    }
+    if (typeof end !== "number" || !Number.isSafeInteger(end) || end < start) {
+      throw new AuditError("source_ref.byte_end must be a safe integer >= byte_start");
+    }
+  }
+
+  const observer = bundle.observer;
+  const observerKeys = [
+    "schema", "last_route", "last_window_sha256", "max_local_bytes",
+    "resident_bytes", "summary_digest", "total_bytes_seen", "stream_id",
+    "sequence", "state_digest", "evidence_digest",
+  ];
+  if (!hasExactKeysJs(observer, observerKeys)) {
+    throw new AuditError("StructuralExecution observer evidence fields are invalid");
+  }
+  if (observer.schema !== "vl.structural-observer-evidence.v1") {
+    throw new AuditError("StructuralExecution observer evidence schema mismatch");
+  }
+  if (typeof observer.stream_id !== "string" || !observer.stream_id.trim()) {
+    throw new AuditError("StructuralExecution observer stream_id must be non-empty");
+  }
+  if (!new Set(["WARMUP", "ROUTINE", "INSPECT", "NOVEL"]).has(observer.last_route)) {
+    throw new AuditError("StructuralExecution observer route is invalid");
+  }
+  requireSha256HexJs(observer.state_digest, "observer.state_digest");
+  requireSha256HexJs(observer.last_window_sha256, "observer.last_window_sha256");
+  const summaryDg = requireSha256HexJs(observer.summary_digest, "observer.summary_digest");
+  const reqNonnegativeSafeInt = (value, label) => {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+      throw new AuditError(label + " must be a non-negative safe integer");
+    }
+    return value;
+  };
+  const sequence = reqNonnegativeSafeInt(observer.sequence, "observer.sequence");
+  const totalSeen = reqNonnegativeSafeInt(observer.total_bytes_seen, "observer.total_bytes_seen");
+  const resident = reqNonnegativeSafeInt(observer.resident_bytes, "observer.resident_bytes");
+  const maxLocal = reqNonnegativeSafeInt(observer.max_local_bytes, "observer.max_local_bytes");
+  if (maxLocal < 1 || resident > maxLocal) {
+    throw new AuditError("StructuralExecution observer violates local memory ceiling");
+  }
+  const expectedSummary = domainDigest("vl.stream-vision-summary.v1", {
+    sequence,
+    state_digest: observer.state_digest,
+    stream_id: observer.stream_id,
+    total_bytes_seen: totalSeen,
+  });
+  if (summaryDg !== expectedSummary) {
+    throw new AuditError("StructuralExecution stream observer summary digest mismatch");
+  }
+  const observerBody = {
+    last_route: observer.last_route,
+    last_window_sha256: observer.last_window_sha256,
+    max_local_bytes: maxLocal,
+    resident_bytes: resident,
+    summary_digest: summaryDg,
+    total_bytes_seen: totalSeen,
+    stream_id: observer.stream_id,
+    sequence,
+    state_digest: observer.state_digest,
+  };
+  const observerDg = requireSha256HexJs(observer.evidence_digest, "observer.evidence_digest");
+  if (observerDg !== domainDigest("vl.structural-observer-evidence.v1", observerBody)) {
+    throw new AuditError("StructuralExecution observer evidence digest mismatch");
+  }
+
+  const refinement = bundle.refinement;
+  let refinementDg = null;
+  if (refinement !== null) {
+    const refinementKeys = [
+      "schema", "digest", "state_count", "coarse_sensor_names", "refined_sensor_names",
+    ];
+    if (!hasExactKeysJs(refinement, refinementKeys)) {
+      throw new AuditError("StructuralExecution refinement reference fields are invalid");
+    }
+    if (refinement.schema !== "vl.observer-refinement-certificate.v1") {
+      throw new AuditError("StructuralExecution refinement schema mismatch");
+    }
+    refinementDg = requireSha256HexJs(refinement.digest, "refinement.digest");
+    const stateCount = reqNonnegativeSafeInt(refinement.state_count, "refinement.state_count");
+    if (stateCount !== obs.unit_ids.length) {
+      throw new AuditError("StructuralExecution refinement state_count differs from observation");
+    }
+    const coarse = refinement.coarse_sensor_names;
+    const refined = refinement.refined_sensor_names;
+    if (
+      !Array.isArray(coarse)
+      || !Array.isArray(refined)
+      || coarse.some((x) => typeof x !== "string" || !x.trim())
+      || refined.some((x) => typeof x !== "string" || !x.trim())
+      || new Set(coarse).size !== coarse.length
+      || new Set(refined).size !== refined.length
+      || coarse.some((x) => !refined.includes(x))
+    ) {
+      throw new AuditError("StructuralExecution refinement sensor names are malformed");
+    }
+  }
+
+  const outcome = bundle.outcome;
+  if (!hasExactKeysJs(outcome, [
+    "schema", "status", "result_capsule_digest", "output_digest", "refusal_reason",
+  ]) || outcome.schema !== "vl.structural-execution-outcome.v1") {
+    throw new AuditError("StructuralExecution outcome fields are invalid");
+  }
+  const status = outcome.status;
+  if (!new Set(["COMPLETED", "REFUSED", "UNRESOLVED"]).has(status)) {
+    throw new AuditError("StructuralExecution outcome status is unsupported");
+  }
+
+  if (status === "COMPLETED") {
+    const capsuleRef = bundle.capsule;
+    const capsuleKeys = [
+      "schema", "digest", "parent_digest", "substrate", "artifact", "source_anchor",
+    ];
+    if (!hasExactKeysJs(capsuleRef, capsuleKeys) || capsuleRef.schema !== "vl.key-state-capsule.v1") {
+      throw new AuditError("StructuralExecution capsule reference is malformed");
+    }
+    const capAudit = auditKeyStateCapsule(capsuleRef.artifact);
+    const capDg = requireSha256HexJs(capsuleRef.digest, "capsule.digest");
+    if (
+      capAudit.capsule_digest !== capDg
+      || capsuleRef.parent_digest !== capsuleRef.artifact.parent_capsule_digest
+      || capsuleRef.substrate !== capAudit.substrate
+    ) {
+      throw new AuditError("StructuralExecution capsule reference mismatch");
+    }
+    const anchors = capsuleRef.artifact.external_anchors;
+    const matching = anchors.filter((a) => a.sha256 === sourceContentDg);
+    if (!matching.length || !matching.some((a) => canonicalJson(a) === canonicalJson(capsuleRef.source_anchor))) {
+      throw new AuditError("StructuralExecution capsule does not bind observed source bytes");
+    }
+
+    const pathRef = bundle.path;
+    const pathKeys = [
+      "schema", "pipeline_id", "receipt_digest", "input_digest", "output_digest",
+      "receipt", "input_payload", "output", "result_capsule_digest",
+    ];
+    if (!hasExactKeysJs(pathRef, pathKeys) || pathRef.schema !== "vl.path-compute-receipt.v1") {
+      throw new AuditError("StructuralExecution path reference is malformed");
+    }
+    const pathAudit = auditPathComputeReceipt(pathRef.receipt);
+    if (
+      pathRef.pipeline_id !== pathAudit.pipeline_id
+      || pathRef.receipt_digest !== pathAudit.receipt_digest
+      || pathRef.receipt_digest !== pathRef.receipt.receipt_digest
+    ) {
+      throw new AuditError("StructuralExecution path receipt reference mismatch");
+    }
+    const hops = pathRef.receipt.hops;
+    if (hops[hops.length - 1].op !== "capsule_step") {
+      throw new AuditError("StructuralExecution terminal path hop is not capsule_step");
+    }
+
+    const inputPayload = pathRef.input_payload;
+    const output = pathRef.output;
+    if (!inputPayload || typeof inputPayload !== "object" || Array.isArray(inputPayload)
+      || !output || typeof output !== "object" || Array.isArray(output)) {
+      throw new AuditError("StructuralExecution path input/output must be objects");
+    }
+    const inputDg = domainDigest("vl.path-payload.v1", inputPayload);
+    const outputDg = domainDigest("vl.path-payload.v1", output);
+    if (pathRef.input_digest !== inputDg || hops[0].input_digest !== inputDg) {
+      throw new AuditError("StructuralExecution path input does not bind the committed context");
+    }
+    if (pathRef.output_digest !== outputDg || pathRef.receipt.final_output_digest !== outputDg) {
+      throw new AuditError("StructuralExecution path output digest mismatch");
+    }
+
+    const expectedContext = {
+      schema: "vl.structural-execution-input.v1",
+      execution_id: bundle.execution_id,
+      observation_digest: obsDg,
+      source_ref_digest: sourceRefDg,
+      observer_evidence_digest: observerDg,
+      refinement_certificate_digest: refinementDg,
+    };
+    if (canonicalJson(inputPayload.execution_context) !== canonicalJson(expectedContext)) {
+      throw new AuditError("StructuralExecution path input context mismatch");
+    }
+    if (
+      inputPayload.kind !== "capsule_state"
+      || canonicalJson(inputPayload.capsule) !== canonicalJson(capsuleRef.artifact)
+    ) {
+      throw new AuditError("StructuralExecution path input capsule mismatch");
+    }
+    if (output.kind !== "capsule_state" || !output.capsule || typeof output.capsule !== "object") {
+      throw new AuditError("StructuralExecution path output is not capsule_state");
+    }
+    const resultAudit = auditKeyStateCapsule(output.capsule);
+    const nav = output.navigation;
+    if (
+      output.capsule.parent_capsule_digest !== capDg
+      || !nav || typeof nav !== "object" || Array.isArray(nav)
+      || nav.from_capsule_digest !== capDg
+      || nav.to_capsule_digest !== resultAudit.capsule_digest
+      || pathRef.result_capsule_digest !== resultAudit.capsule_digest
+    ) {
+      throw new AuditError("StructuralExecution result capsule does not extend the committed input");
+    }
+    if (
+      typeof nav.delta_steps !== "number" || !Number.isSafeInteger(nav.delta_steps)
+      || !new Set(["python-exact", "rust-vl-core", "wasm-vl-wasm"]).has(nav.interpreter_used)
+    ) {
+      throw new AuditError("StructuralExecution navigation metadata is malformed");
+    }
+    if (
+      outcome.status !== "COMPLETED"
+      || outcome.refusal_reason !== null
+      || outcome.output_digest !== outputDg
+      || outcome.result_capsule_digest !== resultAudit.capsule_digest
+    ) {
+      throw new AuditError("StructuralExecution outcome does not match its path result");
+    }
+    return {
+      capsule_digest: capDg,
+      execution_id: bundle.execution_id,
+      observer_evidence_digest: observerDg,
+      observation_digest: obsDg,
+      output_digest: outputDg,
+      path_receipt_digest: pathRef.receipt_digest,
+      receipt_digest: declDg,
+      result_capsule_digest: resultAudit.capsule_digest,
+      status: "PASS",
+    };
+  }
+
+  if (bundle.capsule !== null || bundle.path !== null) {
+    throw new AuditError("Refused StructuralExecution must not contain capsule or path output");
+  }
+  if (typeof outcome.refusal_reason !== "string" || !outcome.refusal_reason.trim()) {
+    throw new AuditError("Refused StructuralExecution requires an explicit refusal_reason");
+  }
+  if (outcome.result_capsule_digest !== null || outcome.output_digest !== null) {
+    throw new AuditError("Refused StructuralExecution must not claim output digests");
+  }
+  return {
+    execution_id: bundle.execution_id,
+    observer_evidence_digest: observerDg,
+    observation_digest: obsDg,
+    receipt_digest: declDg,
+    status: "PASS",
+    outcome_status: status,
+  };
+}
+
 export function auditAnyBundle(bundle) {
   switch (bundle.schema) {
     case "vl.continuity-bundle.v1":
@@ -2639,6 +2967,8 @@ export function auditAnyBundle(bundle) {
       return auditKeyStateCapsule(bundle);
     case "vl.path-compute-receipt.v1":
       return auditPathComputeReceipt(bundle);
+    case "vl.structural-execution-receipt.v1":
+      return auditStructuralExecutionReceipt(bundle);
     default:
       throw new AuditError(`Unknown bundle schema: ${bundle.schema}`);
   }

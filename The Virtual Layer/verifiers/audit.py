@@ -2109,6 +2109,264 @@ def audit_path_compute_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def audit_structural_execution_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Independently audit a compositional Structural Execution receipt."""
+    schema = "vl.structural-execution-receipt.v1"
+    expected = {
+        "schema", "execution_id", "observation", "observer", "refinement",
+        "capsule", "path", "outcome", "parent_receipt_digest", "receipt_digest",
+    }
+    if not _has_exact_keys(bundle, expected):
+        raise AuditError("StructuralExecution receipt missing or unexpected top-level keys.")
+    if bundle["schema"] != schema:
+        raise AuditError("Invalid StructuralExecution receipt schema.")
+    if type(bundle["execution_id"]) is not str or not bundle["execution_id"].strip():
+        raise AuditError("StructuralExecution execution_id must be non-empty string.")
+    decl_dg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    parent_dg = bundle["parent_receipt_digest"]
+    if parent_dg is not None:
+        _require_sha256_hex(parent_dg, "parent_receipt_digest")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_dg = domain_digest(schema, body)
+    if decl_dg != exp_dg:
+        raise AuditError("StructuralExecution receipt_digest mismatch.")
+
+    obs = bundle["observation"]
+    if not _has_exact_keys(obs, {"schema", "digest", "unit_ids", "source_ref"}):
+        raise AuditError("StructuralExecution observation reference fields are invalid.")
+    if obs["schema"] != "vl.structural-observation.v1":
+        raise AuditError("StructuralExecution observation schema mismatch.")
+    obs_dg = _require_sha256_hex(obs["digest"], "observation.digest")
+    unit_ids = obs["unit_ids"]
+    if not isinstance(unit_ids, list) or any(type(x) is not str or not x for x in unit_ids):
+        raise AuditError("StructuralExecution observation unit_ids must be non-empty strings.")
+    if len(set(unit_ids)) != len(unit_ids):
+        raise AuditError("StructuralExecution observation unit_ids must be unique.")
+    source_ref = obs["source_ref"]
+    source_keys = {
+        "schema", "digest", "content_digest", "adapter", "source_id", "revision",
+        "scope", "locator", "byte_start", "byte_end",
+    }
+    if not _has_exact_keys(source_ref, source_keys) or source_ref["schema"] != "vl.source-ref.v1":
+        raise AuditError("StructuralExecution source reference is malformed.")
+    source_ref_dg = _require_sha256_hex(source_ref["digest"], "source_ref.digest")
+    source_content_dg = _require_sha256_hex(source_ref["content_digest"], "source_ref.content_digest")
+    for key in ("adapter", "source_id", "revision", "scope", "locator"):
+        if type(source_ref[key]) is not str or not source_ref[key].strip():
+            raise AuditError(f"source_ref.{key} must be a non-empty string.")
+    source_ref_payload = {
+        "adapter": source_ref["adapter"],
+        "byte_end": source_ref["byte_end"],
+        "byte_start": source_ref["byte_start"],
+        "digest": source_content_dg,
+        "locator": source_ref["locator"],
+        "revision": source_ref["revision"],
+        "scope": source_ref["scope"],
+        "source_id": source_ref["source_id"],
+    }
+    if source_ref_dg != domain_digest("vl.source-ref.v1", source_ref_payload):
+        raise AuditError("StructuralExecution source_ref digest mismatch.")
+    start, end = source_ref["byte_start"], source_ref["byte_end"]
+    if (start is None) != (end is None):
+        raise AuditError("source_ref byte_start/byte_end must be set together.")
+    if start is not None:
+        if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+            raise AuditError("source_ref.byte_start must be a non-negative integer.")
+        if isinstance(end, bool) or not isinstance(end, int) or end < start:
+            raise AuditError("source_ref.byte_end must be an integer >= byte_start.")
+
+    observer = bundle["observer"]
+    observer_keys = {
+        "schema", "last_route", "last_window_sha256", "max_local_bytes",
+        "resident_bytes", "summary_digest", "total_bytes_seen", "stream_id",
+        "sequence", "state_digest", "evidence_digest",
+    }
+    if not _has_exact_keys(observer, observer_keys):
+        raise AuditError("StructuralExecution observer evidence fields are invalid.")
+    if observer["schema"] != "vl.structural-observer-evidence.v1":
+        raise AuditError("StructuralExecution observer evidence schema mismatch.")
+    if type(observer["stream_id"]) is not str or not observer["stream_id"].strip():
+        raise AuditError("StructuralExecution observer stream_id must be non-empty.")
+    if observer["last_route"] not in ("WARMUP", "ROUTINE", "INSPECT", "NOVEL"):
+        raise AuditError("StructuralExecution observer route is invalid.")
+    _require_sha256_hex(observer["state_digest"], "observer.state_digest")
+    _require_sha256_hex(observer["last_window_sha256"], "observer.last_window_sha256")
+    summary_dg = _require_sha256_hex(observer["summary_digest"], "observer.summary_digest")
+    sequence = observer["sequence"]
+    total_seen = observer["total_bytes_seen"]
+    resident = observer["resident_bytes"]
+    max_local = observer["max_local_bytes"]
+    for val, label in (
+        (sequence, "observer.sequence"),
+        (total_seen, "observer.total_bytes_seen"),
+        (resident, "observer.resident_bytes"),
+        (max_local, "observer.max_local_bytes"),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise AuditError(f"{label} must be a non-negative integer.")
+    if max_local < 1 or resident > max_local:
+        raise AuditError("StructuralExecution observer violates local memory ceiling.")
+    exp_summary = domain_digest(
+        "vl.stream-vision-summary.v1",
+        {
+            "sequence": sequence,
+            "state_digest": observer["state_digest"],
+            "stream_id": observer["stream_id"],
+            "total_bytes_seen": total_seen,
+        },
+    )
+    if summary_dg != exp_summary:
+        raise AuditError("StructuralExecution stream observer summary digest mismatch.")
+    observer_body = {
+        k: observer[k]
+        for k in (
+            "last_route", "last_window_sha256", "max_local_bytes", "resident_bytes",
+            "summary_digest", "total_bytes_seen", "stream_id", "sequence", "state_digest",
+        )
+    }
+    observer_dg = _require_sha256_hex(observer["evidence_digest"], "observer.evidence_digest")
+    if observer_dg != domain_digest("vl.structural-observer-evidence.v1", observer_body):
+        raise AuditError("StructuralExecution observer evidence digest mismatch.")
+
+    refinement = bundle["refinement"]
+    refinement_dg: str | None = None
+    if refinement is not None:
+        refinement_keys = {
+            "schema", "digest", "state_count", "coarse_sensor_names", "refined_sensor_names"
+        }
+        if not _has_exact_keys(refinement, refinement_keys):
+            raise AuditError("StructuralExecution refinement reference fields are invalid.")
+        if refinement["schema"] != "vl.observer-refinement-certificate.v1":
+            raise AuditError("StructuralExecution refinement schema mismatch.")
+        refinement_dg = _require_sha256_hex(refinement["digest"], "refinement.digest")
+        state_count = refinement["state_count"]
+        if isinstance(state_count, bool) or not isinstance(state_count, int) or state_count != len(unit_ids):
+            raise AuditError("StructuralExecution refinement state_count differs from observation.")
+        coarse_names, refined_names = refinement["coarse_sensor_names"], refinement["refined_sensor_names"]
+        if (
+            not isinstance(coarse_names, list)
+            or not isinstance(refined_names, list)
+            or any(type(x) is not str or not x.strip() for x in coarse_names + refined_names)
+            or len(set(coarse_names)) != len(coarse_names)
+            or len(set(refined_names)) != len(refined_names)
+            or not set(coarse_names) <= set(refined_names)
+        ):
+            raise AuditError("StructuralExecution refinement sensor names are malformed.")
+
+    outcome = bundle["outcome"]
+    outcome_keys = {"schema", "status", "result_capsule_digest", "output_digest", "refusal_reason"}
+    if not _has_exact_keys(outcome, outcome_keys) or outcome["schema"] != "vl.structural-execution-outcome.v1":
+        raise AuditError("StructuralExecution outcome fields are invalid.")
+    status = outcome["status"]
+    if status not in ("COMPLETED", "REFUSED", "UNRESOLVED"):
+        raise AuditError("StructuralExecution outcome status is unsupported.")
+
+    if status == "COMPLETED":
+        capsule_ref = bundle["capsule"]
+        capsule_keys = {"schema", "digest", "parent_digest", "substrate", "artifact", "source_anchor"}
+        if not _has_exact_keys(capsule_ref, capsule_keys) or capsule_ref["schema"] != "vl.key-state-capsule.v1":
+            raise AuditError("StructuralExecution capsule reference is malformed.")
+        cap_audit = audit_key_state_capsule(capsule_ref["artifact"])
+        cap_dg = _require_sha256_hex(capsule_ref["digest"], "capsule.digest")
+        if (
+            cap_audit["capsule_digest"] != cap_dg
+            or capsule_ref["parent_digest"] != capsule_ref["artifact"]["parent_capsule_digest"]
+            or capsule_ref["substrate"] != cap_audit["substrate"]
+        ):
+            raise AuditError("StructuralExecution capsule reference mismatch.")
+        anchors = capsule_ref["artifact"]["external_anchors"]
+        matching = [a for a in anchors if a["sha256"] == source_content_dg]
+        if not matching or capsule_ref["source_anchor"] not in matching:
+            raise AuditError("StructuralExecution capsule does not bind observed source bytes.")
+
+        path = bundle["path"]
+        path_keys = {
+            "schema", "pipeline_id", "receipt_digest", "input_digest", "output_digest",
+            "receipt", "input_payload", "output", "result_capsule_digest",
+        }
+        if not _has_exact_keys(path, path_keys) or path["schema"] != "vl.path-compute-receipt.v1":
+            raise AuditError("StructuralExecution path reference is malformed.")
+        path_audit = audit_path_compute_receipt(path["receipt"])
+        if (
+            path["pipeline_id"] != path_audit["pipeline_id"]
+            or path["receipt_digest"] != path_audit["receipt_digest"]
+            or path["receipt_digest"] != path["receipt"]["receipt_digest"]
+        ):
+            raise AuditError("StructuralExecution path receipt reference mismatch.")
+        if path["receipt"]["hops"][-1]["op"] != "capsule_step":
+            raise AuditError("StructuralExecution terminal path hop is not capsule_step.")
+
+        input_payload, output = path["input_payload"], path["output"]
+        if not isinstance(input_payload, Mapping) or not isinstance(output, Mapping):
+            raise AuditError("StructuralExecution path input/output must be objects.")
+        input_dg = domain_digest("vl.path-payload.v1", input_payload)
+        output_dg = domain_digest("vl.path-payload.v1", output)
+        if path["input_digest"] != input_dg or path["receipt"]["hops"][0]["input_digest"] != input_dg:
+            raise AuditError("StructuralExecution path input does not bind the committed context.")
+        if path["output_digest"] != output_dg or path["receipt"]["final_output_digest"] != output_dg:
+            raise AuditError("StructuralExecution path output digest mismatch.")
+
+        expected_context = {
+            "schema": "vl.structural-execution-input.v1",
+            "execution_id": bundle["execution_id"],
+            "observation_digest": obs_dg,
+            "source_ref_digest": source_ref_dg,
+            "observer_evidence_digest": observer_dg,
+            "refinement_certificate_digest": refinement_dg,
+        }
+        if input_payload.get("execution_context") != expected_context:
+            raise AuditError("StructuralExecution path input context mismatch.")
+        if input_payload.get("kind") != "capsule_state" or input_payload.get("capsule") != capsule_ref["artifact"]:
+            raise AuditError("StructuralExecution path input capsule mismatch.")
+
+        if output.get("kind") != "capsule_state" or not isinstance(output.get("capsule"), Mapping):
+            raise AuditError("StructuralExecution path output is not capsule_state.")
+        result_audit = audit_key_state_capsule(output["capsule"])
+        nav = output.get("navigation")
+        if (
+            output["capsule"].get("parent_capsule_digest") != cap_dg
+            or not isinstance(nav, Mapping)
+            or nav.get("from_capsule_digest") != cap_dg
+            or nav.get("to_capsule_digest") != result_audit["capsule_digest"]
+            or path["result_capsule_digest"] != result_audit["capsule_digest"]
+        ):
+            raise AuditError("StructuralExecution result capsule does not extend the committed input.")
+        if (
+            outcome.get("status") != "COMPLETED"
+            or outcome.get("refusal_reason") is not None
+            or outcome.get("output_digest") != output_dg
+            or outcome.get("result_capsule_digest") != result_audit["capsule_digest"]
+        ):
+            raise AuditError("StructuralExecution outcome does not match its path result.")
+        return {
+            "capsule_digest": cap_dg,
+            "execution_id": bundle["execution_id"],
+            "observer_evidence_digest": observer_dg,
+            "observation_digest": obs_dg,
+            "output_digest": output_dg,
+            "path_receipt_digest": path["receipt_digest"],
+            "receipt_digest": decl_dg,
+            "result_capsule_digest": result_audit["capsule_digest"],
+            "status": "PASS",
+        }
+
+    if bundle["capsule"] is not None or bundle["path"] is not None:
+        raise AuditError("Refused StructuralExecution must not contain capsule or path output.")
+    reason = outcome.get("refusal_reason")
+    if type(reason) is not str or not reason.strip():
+        raise AuditError("Refused StructuralExecution requires an explicit refusal_reason.")
+    if outcome.get("result_capsule_digest") is not None or outcome.get("output_digest") is not None:
+        raise AuditError("Refused StructuralExecution must not claim output digests.")
+    return {
+        "execution_id": bundle["execution_id"],
+        "observer_evidence_digest": observer_dg,
+        "observation_digest": obs_dg,
+        "receipt_digest": decl_dg,
+        "status": "PASS",
+        "outcome_status": status,
+    }
+
+
 # ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
@@ -2452,6 +2710,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_key_state_capsule(bundle)
         elif schema == "vl.path-compute-receipt.v1":
             res = audit_path_compute_receipt(bundle)
+        elif schema == "vl.structural-execution-receipt.v1":
+            res = audit_structural_execution_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))
