@@ -71,3 +71,9 @@ Peer trust is now represented as signed, versioned state rather than a collectio
 
 The E-CPU recovery-lineage implementation is the design reference for the next trust-continuity layer: independent durable authorities must anchor registry digests before the project can claim protection against rollback of the entire local trust store. Stage 10.4 does not claim distributed consensus, automatic live policy reload, or hardware-backed key custody.
 
+## Stage 10.5 Quorum-Anchored Trust Continuity
+
+Signed registry versions can now be anchored by a fixed membership of independent Ed25519 authorities. The fixed membership pins both authority member keys and the separate registry-signing root; each authority independently verifies the complete signed registry document before voting. Each authority persists its one-prepare-per-generation choice and signed commit decisions in a separate WAL/FULL hash-chained journal. A strict-majority prepare certificate and a strict-majority durable commit quorum are both required; a quorum read must independently establish the current head before a registry can be installed or accepted as current. Coordinator recovery reuses an existing partial-commit certificate, while stale-restored minority journals are excluded from the read and next-write quorum. See [Trust Continuity Quorum](The%20Virtual%20Layer/docs/TRUST_CONTINUITY_QUORUM.md).
+
+The protocol assumes crash-fault, non-equivocating authorities and out-of-band fixed membership. It does not claim Byzantine fault tolerance or protection if a quorum of authority databases is rolled back or compromised.
+

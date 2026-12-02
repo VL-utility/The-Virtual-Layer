@@ -1,4 +1,4 @@
-name: Python Stage 10 Trust Lifecycle Verification
+name: Python Stage 10 Quorum Trust Continuity Verification
 
 on:
   push:
@@ -6,6 +6,9 @@ on:
       - "The Virtual Layer/python/vl/attestation.py"
       - "The Virtual Layer/python/vl/attestation_identity.py"
       - "The Virtual Layer/python/vl/trust_lifecycle.py"
+      - "The Virtual Layer/python/vl/trust_continuity.py"
+      - "The Virtual Layer/tests/test_trust_continuity.py"
+      - "The Virtual Layer/docs/TRUST_CONTINUITY_QUORUM.md"
       - "The Virtual Layer/tests/test_transport_trust_lifecycle.py"
       - "The Virtual Layer/docs/TRANSPORT_TRUST_LIFECYCLE.md"
       - "The Virtual Layer/python/vl/__init__.py"
@@ -27,6 +30,9 @@ on:
     paths:
       - "The Virtual Layer/python/vl/attestation_identity.py"
       - "The Virtual Layer/python/vl/trust_lifecycle.py"
+      - "The Virtual Layer/python/vl/trust_continuity.py"
+      - "The Virtual Layer/tests/test_trust_continuity.py"
+      - "The Virtual Layer/docs/TRUST_CONTINUITY_QUORUM.md"
       - "The Virtual Layer/tests/test_transport_trust_lifecycle.py"
       - "The Virtual Layer/docs/TRANSPORT_TRUST_LIFECYCLE.md"
       - "The Virtual Layer/python/vl/__init__.py"
@@ -52,7 +58,7 @@ permissions:
 
 jobs:
   phase10:
-    name: Stage 10.4 trust lifecycle plus Stage 10.1/10.2/10.3 regression verification
+    name: Stage 10.5 quorum trust continuity plus Stage 10.1–10.4 regression verification
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -88,4 +94,5 @@ jobs:
             tests/test_structural_execution_contract.py \
             tests/test_transport_execution_attestations.py \
             tests/test_transport_execution_protocol.py \
-            tests/test_transport_trust_lifecycle.py
+            tests/test_transport_trust_lifecycle.py \
+            tests/test_trust_continuity.py
