@@ -22,6 +22,8 @@ const SHA256_K: [u32; 64] = [
 
 static mut SCRATCH_IN: [u8; 65536] = [0u8; 65536];
 static mut SCRATCH_OUT: [u8; 64] = [0u8; 64];
+// Separate work memory preserves the existing SHA-256 and VLKC scratch contracts.
+static mut SCRATCH_RULE90_TMP: [u8; 65536] = [0u8; 65536];
 static mut SCRATCH_CAPSULE_OUT: [u8; 65536] = [0u8; 65536];
 static mut GF2_CUR_A: [u64; 4096] = [0u64; 4096];
 static mut GF2_NXT_A: [u64; 4096] = [0u64; 4096];
@@ -34,6 +36,77 @@ pub extern "C" fn vl_wasm_scratch_in_ptr() -> *mut u8 {
 #[no_mangle]
 pub extern "C" fn vl_wasm_scratch_out_ptr() -> *mut u8 {
     core::ptr::addr_of_mut!(SCRATCH_OUT) as *mut u8
+}
+
+/// Navigate periodic-ring Rule 90 in place over the first `n_cells` bytes
+/// of `SCRATCH_IN`, using a separate fixed work vector.
+///
+/// In characteristic two, `(S + S^-1)^(2^k) = S^(2^k) + S^(-2^k)`,
+/// so this performs one neighbor-XOR pass per set bit of `steps`.
+///
+/// Return codes: 0 success, -1 invalid ring length, -2 non-binary input.
+/// The full input is validated before any mutation.
+///
+/// # Safety
+///
+/// The host must not access scratch memory concurrently with this call.
+#[no_mangle]
+pub extern "C" fn vl_wasm_rule90_navigate_u8(n_cells: u32, steps: u64) -> i32 {
+    let n = n_cells as usize;
+    if n == 0 || n > 65536 {
+        return -1;
+    }
+
+    unsafe {
+        let input = core::ptr::addr_of_mut!(SCRATCH_IN).cast::<u8>();
+        let temporary = core::ptr::addr_of_mut!(SCRATCH_RULE90_TMP).cast::<u8>();
+
+        let mut index = 0usize;
+        while index < n {
+            if *input.add(index) > 1 {
+                return -2;
+            }
+            index += 1;
+        }
+
+        let mut current_is_input = true;
+        let mut remaining = steps;
+        let mut shift = 1usize % n;
+        while remaining != 0 {
+            if (remaining & 1) != 0 {
+                let (source, destination) = if current_is_input {
+                    (input as *const u8, temporary)
+                } else {
+                    (temporary as *const u8, input)
+                };
+                let mut cell = 0usize;
+                while cell < n {
+                    let left = if cell >= shift {
+                        cell - shift
+                    } else {
+                        cell + n - shift
+                    };
+                    let right = if cell + shift < n {
+                        cell + shift
+                    } else {
+                        cell + shift - n
+                    };
+                    *destination.add(cell) = *source.add(left) ^ *source.add(right);
+                    cell += 1;
+                }
+                current_is_input = !current_is_input;
+            }
+            remaining >>= 1;
+            if remaining != 0 {
+                shift = (shift * 2) % n;
+            }
+        }
+
+        if !current_is_input {
+            core::ptr::copy_nonoverlapping(temporary, input, n);
+        }
+    }
+    0
 }
 
 #[no_mangle]
@@ -599,5 +672,85 @@ pub unsafe extern "C" fn vl_wasm_capsule_step(in_len: usize, delta_steps: i64) -
             expected_len as i32
         }
         _ => -2,
+    }
+}
+
+#[cfg(test)]
+mod rule90_wasm_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::vec::Vec;
+
+    static SCRATCH_LOCK: Mutex<()> = Mutex::new(());
+
+    fn stepwise(cells: &[u8], steps: usize) -> Vec<u8> {
+        let mut current = cells.to_vec();
+        for _ in 0..steps {
+            let n = current.len();
+            let mut next = vec![0u8; n];
+            for index in 0..n {
+                next[index] = current[(index + n - 1) % n]
+                    ^ current[(index + 1) % n];
+            }
+            current = next;
+        }
+        current
+    }
+
+    #[test]
+    fn periodic_rule90_matches_stepwise_reference_and_preserves_sha_vlkc_buffers() {
+        let _guard = SCRATCH_LOCK.lock().unwrap();
+        let cases: &[(&[u8], usize)] = &[
+            (&[1], 0),
+            (&[1], 1),
+            (&[1, 0], 1),
+            (&[1, 0, 0, 0, 0], 1),
+            (&[0, 0, 1, 0, 0], 7),
+            (&[1, 0, 1, 1, 0, 0, 1, 0], 31),
+            (&[1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0], 127),
+        ];
+        unsafe {
+            let output = core::ptr::addr_of_mut!(SCRATCH_OUT).cast::<u8>();
+            let capsule = core::ptr::addr_of_mut!(SCRATCH_CAPSULE_OUT).cast::<u8>();
+            *output = 0x5a;
+            *capsule = 0xa5;
+        }
+        for &(initial, steps) in cases {
+            unsafe {
+                let input = core::ptr::addr_of_mut!(SCRATCH_IN).cast::<u8>();
+                core::ptr::copy_nonoverlapping(initial.as_ptr(), input, initial.len());
+            }
+            assert_eq!(
+                vl_wasm_rule90_navigate_u8(initial.len() as u32, steps as u64),
+                0
+            );
+            let actual = unsafe {
+                let input = core::ptr::addr_of!(SCRATCH_IN).cast::<u8>();
+                core::slice::from_raw_parts(input, initial.len()).to_vec()
+            };
+            assert_eq!(actual, stepwise(initial, steps));
+        }
+        unsafe {
+            assert_eq!(*core::ptr::addr_of!(SCRATCH_OUT).cast::<u8>(), 0x5a);
+            assert_eq!(*core::ptr::addr_of!(SCRATCH_CAPSULE_OUT).cast::<u8>(), 0xa5);
+        }
+    }
+
+    #[test]
+    fn periodic_rule90_rejects_invalid_inputs_without_mutation() {
+        let _guard = SCRATCH_LOCK.lock().unwrap();
+        assert_eq!(vl_wasm_rule90_navigate_u8(0, 1), -1);
+        assert_eq!(vl_wasm_rule90_navigate_u8(65537, 1), -1);
+        unsafe {
+            let input = core::ptr::addr_of_mut!(SCRATCH_IN).cast::<u8>();
+            *input.add(0) = 1;
+            *input.add(1) = 2;
+        }
+        assert_eq!(vl_wasm_rule90_navigate_u8(2, 1), -2);
+        let actual = unsafe {
+            let input = core::ptr::addr_of!(SCRATCH_IN).cast::<u8>();
+            core::slice::from_raw_parts(input, 2).to_vec()
+        };
+        assert_eq!(actual, [1, 2]);
     }
 }
