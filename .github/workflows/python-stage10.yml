@@ -17,6 +17,10 @@ on:
       - ".github/workflows/python-stage10.yml"
   pull_request:
     paths:
+      - "The Virtual Layer/python/vl/attestation.py"
+      - "The Virtual Layer/verifiers/audit_transport.py"
+      - "The Virtual Layer/verifiers/audit_transport.mjs"
+      - "The Virtual Layer/tests/test_transport_execution_attestations.py"
       - "The Virtual Layer/python/vl/net_guard.py"
       - "The Virtual Layer/python/vl/external_bus.py"
       - "The Virtual Layer/python/vl/daemon.py"
