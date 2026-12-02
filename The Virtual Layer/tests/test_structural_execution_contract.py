@@ -229,13 +229,36 @@ def test_structural_execution_records_refusal_without_fabricating_downstream_art
 def test_structural_execution_binds_parent_receipt_chain():
     observation, summary, refinement, capsule, path_result = _fixture()
     parent = "a" * 64
-    receipt = compose_structural_execution(
-        execution_id="fixture.structural-execution.child",
+    execution_id = "fixture.structural-execution.child"
+    child_input = structural_execution_path_input(
+        execution_id=execution_id,
         observation=observation,
         observer_summary=summary,
         refinement_certificate=refinement,
         capsule=capsule,
-        path_result=path_result,
+    )
+    child_fabric = ActivePathComputeFabric(ExternalMemoryBus(max_local_bytes=4096))
+    child_path_result = child_fabric.execute_pipeline(
+        [
+            {
+                "hop_id": "capsule-step-child",
+                "stage": {
+                    "op": "capsule_step",
+                    "delta_steps": 23,
+                    "interpreter": "python",
+                },
+            }
+        ],
+        pipeline_id="fixture.structural-execution.path-child",
+        initial_input=child_input,
+    )
+    receipt = compose_structural_execution(
+        execution_id=execution_id,
+        observation=observation,
+        observer_summary=summary,
+        refinement_certificate=refinement,
+        capsule=capsule,
+        path_result=child_path_result,
         parent_receipt_digest=parent,
     )
     assert receipt["parent_receipt_digest"] == parent
