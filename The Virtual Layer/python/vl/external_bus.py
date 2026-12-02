@@ -31,15 +31,27 @@ import json
 import math
 from pathlib import Path
 import re
+import secrets
 import ssl
 import struct
 import sys
 import threading
 import time
+import uuid
 from typing import Any, Protocol
 import urllib.parse
 
 from vl.authority import AuthorityRefusedError
+from vl.attestation import (
+    AttestationReplayStore,
+    TransportAttestationError,
+    build_remote_hop_receipt,
+    build_signed_remote_hop_execution_claim,
+    build_signed_transport_execution_attestation,
+    transport_observation_from_response,
+    verify_remote_hop_receipt,
+    verify_transport_execution_attestation,
+)
 from vl.canonical import GENESIS_DIGEST, MAX_SAFE_INTEGER, canonical_bytes, domain_digest, sha256_hex
 from vl.capsule import KeyStateCapsule
 from vl.net_guard import pinned_http_request, resolve_and_pin_url
@@ -49,6 +61,7 @@ from vl.transit import OnlineFlashStreamState, VirtualMemoryMovementView
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 PATH_RECEIPT_SCHEMA: str = "vl.path-compute-receipt.v1"
+ATTESTED_PATH_RECEIPT_SCHEMA: str = "vl.attested-path-compute-receipt.v1"
 DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
 _VALID_HOP_ROLES: frozenset[str] = frozenset({"l2_carrier", "l3_transform", "relay_compute"})
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -1244,6 +1257,91 @@ def verify_path_compute_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def verify_attested_path_compute_receipt(
+    bundle: Mapping[str, Any],
+    *,
+    trusted_reporters: Mapping[str, str],
+    trusted_peers: Mapping[str, Mapping[str, Any]],
+    expected_remote_hop_indices: Sequence[int] | None = None,
+) -> dict[str, Any]:
+    """Verify a legacy path receipt plus the signed transport evidence for each remote hop."""
+    expected = {"schema", "path_receipt", "attestations", "remote_hop_indices", "receipt_digest"}
+    if not isinstance(bundle, Mapping) or set(bundle.keys()) != expected:
+        raise AuthorityRefusedError("Malformed attested path receipt top-level keys.")
+    if bundle["schema"] != ATTESTED_PATH_RECEIPT_SCHEMA:
+        raise AuthorityRefusedError("Invalid attested path receipt schema.")
+    path_ver = verify_path_compute_receipt(bundle["path_receipt"])
+    indices = bundle["remote_hop_indices"]
+    if not isinstance(indices, list) or any(type(x) is not int or x < 0 for x in indices):
+        raise AuthorityRefusedError("remote_hop_indices must be a list of non-negative integers.")
+    if len(set(indices)) != len(indices) or indices != sorted(indices):
+        raise AuthorityRefusedError("remote_hop_indices must be sorted and unique.")
+    if expected_remote_hop_indices is not None and list(expected_remote_hop_indices) != indices:
+        raise AuthorityRefusedError("Attested remote hop set does not match the requested remote hops.")
+    records = bundle["attestations"]
+    if not isinstance(records, list) or len(records) != len(indices):
+        raise AuthorityRefusedError("Attestation record count does not match remote_hop_indices.")
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    expected_digest = domain_digest(ATTESTED_PATH_RECEIPT_SCHEMA, body)
+    if bundle["receipt_digest"] != expected_digest:
+        raise AuthorityRefusedError("Attested path receipt digest mismatch.")
+
+    hops = bundle["path_receipt"]["hops"]
+    verified_attestations: list[dict[str, Any]] = []
+    seen_indices: set[int] = set()
+    for record in records:
+        if not isinstance(record, Mapping) or set(record.keys()) != {"hop_index", "attestation"}:
+            raise AuthorityRefusedError("Malformed attestation reference in attested path receipt.")
+        idx = record["hop_index"]
+        if type(idx) is not int or idx not in indices or idx in seen_indices or idx >= len(hops):
+            raise AuthorityRefusedError("Attestation reference has invalid or duplicate hop_index.")
+        seen_indices.add(idx)
+        claim = record["attestation"]["peer_claim"]
+        summary = verify_transport_execution_attestation(
+            record["attestation"],
+            trusted_reporters=trusted_reporters,
+            trusted_peers=trusted_peers,
+            expected_request_id=record["attestation"].get("request_id"),
+            expected_path_receipt_digest=claim.get("path_receipt_digest"),
+        )
+        hop = hops[idx]
+        if claim.get("schema") != "vl.transport-execution-claim.v2":
+            raise AuthorityRefusedError("Attested path remote hops require execution-claim v2.")
+        bindings = {
+            "hop_index": idx,
+            "hop_id": hop["hop_id"],
+            "input_digest": hop["input_digest"],
+            "output_digest": hop["output_digest"],
+        }
+        for key, expected_value in bindings.items():
+            if claim.get(key) != expected_value:
+                raise AuthorityRefusedError(f"Signed remote hop {key} does not match path receipt.")
+        if summary["peer_id"] != claim["peer_id"]:
+            raise AuthorityRefusedError("Attestation peer identity mismatch.")
+        receipt = claim["hop_receipt"]
+        if (
+            receipt.get("input_digest") != hop["input_digest"]
+            or receipt.get("output_digest") != hop["output_digest"]
+            or receipt.get("hop_id") != hop["hop_id"]
+            or receipt.get("op") != hop["op"]
+            or receipt.get("role") != hop["role"]
+            or receipt.get("delta_ttl") != hop["delta_ttl"]
+            or receipt.get("external_bytes_scanned") != hop["external_bytes_scanned"]
+            or receipt.get("emitted_bytes") != hop["emitted_bytes"]
+        ):
+            raise AuthorityRefusedError("Signed remote hop receipt does not match path receipt hop.")
+        verified_attestations.append(summary)
+    if seen_indices != set(indices):
+        raise AuthorityRefusedError("Missing transport attestation for one or more declared remote hops.")
+    return {
+        "attestations_verified": len(verified_attestations),
+        "attested_path_receipt_digest": expected_digest,
+        "path_receipt_digest": path_ver["receipt_digest"],
+        "remote_hop_indices": list(indices),
+        "status": "PASS",
+    }
+
+
 class ActivePathComputeFabric:
     """Orchestrates multi-hop active path computation across local hops, Linux kernel paths,
     and remote TLS/auth-hardened `VL-Daemon` peer relays, enforcing fail-closed cryptographic hop-chain receipts."""
@@ -1260,6 +1358,11 @@ class ActivePathComputeFabric:
         client_keyfile: str | Path | None = None,
         resolver: Callable[..., list[Any]] | None = None,
         allow_private_dns_ips: bool = False,
+        transport_identity: Any | None = None,
+        trusted_reporters: Mapping[str, str] | None = None,
+        trusted_peers: Mapping[str, Mapping[str, Any]] | None = None,
+        replay_store: AttestationReplayStore | None = None,
+        require_remote_attestations: bool = False,
     ) -> None:
         self.external_bus = external_bus
         self.allowed_peer_hosts = tuple(allowed_peer_hosts)
@@ -1270,6 +1373,17 @@ class ActivePathComputeFabric:
         self.client_keyfile = client_keyfile
         self.resolver = resolver
         self.allow_private_dns_ips = bool(allow_private_dns_ips)
+        self.transport_identity = transport_identity
+        self.trusted_reporters = dict(trusted_reporters or {})
+        self.trusted_peers = {str(k): dict(v) for k, v in (trusted_peers or {}).items()}
+        self.replay_store = replay_store
+        if type(require_remote_attestations) is not bool:
+            raise ExternalBusError("require_remote_attestations must be boolean.")
+        self.require_remote_attestations = require_remote_attestations
+        if self.transport_identity is not None:
+            self.trusted_reporters.setdefault(
+                self.transport_identity.peer_id, self.transport_identity.public_key_hex
+            )
 
     def _call_remote_hop(
         self,
@@ -1277,19 +1391,76 @@ class ActivePathComputeFabric:
         stage: Mapping[str, Any],
         incoming_payload: Mapping[str, Any] | None,
         hop_id: str,
+        *,
+        hop_index: int,
         auth_token: str | None = None,
         ca_file: str | Path | None = None,
+        require_attestation: bool = False,
+        peer_id: str | None = None,
+        parent_capsule_digest: str | None = None,
+        result_capsule_digest: str | None = None,
     ) -> dict[str, Any]:
         base = peer_url.rstrip("/")
-        req_body = {
+        parsed = urllib.parse.urlparse(base)
+        if not parsed.hostname:
+            raise AuthorityRefusedError("Remote path peer URL has no hostname.")
+        req_body: dict[str, Any] = {
             "hop_id": hop_id,
             "incoming_payload": dict(incoming_payload) if incoming_payload is not None else None,
             "stage": dict(stage),
         }
+        request_id = ""
+        nonce = ""
+        stage_id = str(stage.get("stage_id", stage.get("op", ""))).strip()
+        stage_digest = domain_digest("vl.path-stage.v1", dict(stage))
+        input_digest = domain_digest(
+            "vl.path-payload.v1", dict(incoming_payload) if incoming_payload is not None else {}
+        )
+        trusted_peer: Mapping[str, Any] | None = None
+
+        if require_attestation:
+            if parsed.scheme.lower() != "https":
+                raise AuthorityRefusedError("Attested remote path execution requires HTTPS.")
+            if self.transport_identity is None or self.replay_store is None:
+                raise AuthorityRefusedError("Attested remote execution requires a persistent local transport identity and replay store.")
+            if type(peer_id) is not str or not peer_id.strip():
+                raise AuthorityRefusedError("Attested remote hop requires configured peer_id.")
+            trusted_peer = self.trusted_peers.get(peer_id)
+            if not isinstance(trusted_peer, Mapping):
+                raise AuthorityRefusedError(f"Remote peer {peer_id!r} is not present in trusted_execution_peers.")
+            peer_host = parsed.hostname.lower().strip("[]")
+            try:
+                peer_port = parsed.port or 443
+            except ValueError as exc:
+                raise AuthorityRefusedError("Malformed remote peer URL port.") from exc
+            allowed_hosts = trusted_peer.get("allowed_hosts")
+            allowed_ports = trusted_peer.get("allowed_ports")
+            if not isinstance(allowed_hosts, (list, tuple, set)) or peer_host not in {
+                str(x).lower().strip("[]") for x in allowed_hosts
+            }:
+                raise AuthorityRefusedError("Remote peer URL hostname is not covered by its trust policy.")
+            if not isinstance(allowed_ports, (list, tuple, set)) or peer_port not in allowed_ports:
+                raise AuthorityRefusedError("Remote peer URL port is not covered by its trust policy.")
+            request_id = uuid.uuid4().hex
+            nonce = secrets.token_hex(32)
+            challenge = {
+                "schema": "vl.remote-path-execution-challenge.v1",
+                "request_id": request_id,
+                "nonce": nonce,
+                "hop_index": hop_index,
+                "hop_id": hop_id,
+                "stage_id": stage_id,
+                "stage_digest": stage_digest,
+                "input_digest": input_digest,
+                "parent_capsule_digest": parent_capsule_digest,
+                "result_capsule_digest": result_capsule_digest,
+            }
+            req_body["attestation_challenge"] = challenge
+
         raw = json.dumps(req_body, sort_keys=True, allow_nan=False).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
-            "User-Agent": "VLPathFabric/0.2",
+            "User-Agent": "VLPathFabric/0.3",
         }
         if auth_token:
             headers["Authorization"] = f"Bearer {auth_token}"
@@ -1322,7 +1493,66 @@ class ActivePathComputeFabric:
         if not (200 <= resp.status < 300):
             err_txt = resp.body.decode("utf-8", errors="replace")
             raise ExternalBusError(f"Remote hop {peer_url} failed: HTTP {resp.status} {err_txt}")
-        return json.loads(resp.body.decode("utf-8"))
+        try:
+            doc = json.loads(resp.body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AuthorityRefusedError("Remote path peer returned malformed JSON.") from exc
+        if not isinstance(doc, dict):
+            raise AuthorityRefusedError("Remote path peer response must be a JSON object.")
+
+        if require_attestation:
+            claim = doc.get("execution_claim")
+            hop_receipt = doc.get("hop_receipt")
+            if not isinstance(claim, Mapping) or not isinstance(hop_receipt, Mapping):
+                raise AuthorityRefusedError("Strict remote hop omitted its signed execution claim or hop receipt.")
+            if claim.get("peer_id") != peer_id:
+                raise AuthorityRefusedError("Remote hop signed identity does not match the configured peer_id.")
+            hop_receipt_digest = verify_remote_hop_receipt(hop_receipt)
+            expected_claim_fields = {
+                "request_id": request_id,
+                "nonce": nonce,
+                "hop_index": hop_index,
+                "hop_id": hop_id,
+                "stage_id": stage_id,
+                "input_digest": input_digest,
+                "output_digest": domain_digest("vl.path-payload.v1", doc.get("output")),
+                "path_receipt_digest": hop_receipt_digest,
+            }
+            for field, expected_value in expected_claim_fields.items():
+                if claim.get(field) != expected_value:
+                    raise AuthorityRefusedError(f"Remote peer claim {field} mismatch.")
+            if (
+                hop_receipt.get("stage_digest") != stage_digest
+                or hop_receipt.get("input_digest") != input_digest
+                or hop_receipt.get("op") != stage.get("op")
+                or hop_receipt.get("hop_id") != hop_id
+                or hop_receipt.get("hop_index") != hop_index
+            ):
+                raise AuthorityRefusedError("Remote hop receipt does not bind the requested stage and input.")
+
+            transport = transport_observation_from_response(resp)
+            attestation = build_signed_transport_execution_attestation(
+                issuer_id=self.transport_identity.peer_id,
+                keypair=self.transport_identity.keypair,
+                request_id=request_id,
+                nonce=nonce,
+                sequence=self.transport_identity.next_sequence(),
+                transport=transport,
+                peer_claim=claim,
+            )
+            verified = self.replay_store.accept(
+                attestation,
+                trusted_reporters=self.trusted_reporters,
+                trusted_peers=self.trusted_peers,
+                expected_nonce=nonce,
+                expected_request_id=request_id,
+                expected_path_receipt_digest=hop_receipt_digest,
+            )
+            doc["_transport_attestation"] = attestation
+            doc["_transport_verification"] = verified
+            doc["_remote_hop_receipt"] = dict(hop_receipt)
+
+        return doc
 
     def execute_pipeline(
         self,
@@ -1339,6 +1569,8 @@ class ActivePathComputeFabric:
         cur_input_dg = domain_digest("vl.path-payload.v1", cur_payload if cur_payload is not None else {})
         prev_hop_dg = GENESIS_DIGEST
         hop_records: list[dict[str, Any]] = []
+        remote_attestations: list[dict[str, Any]] = []
+        remote_hop_indices: list[int] = []
         ext_total = 0
 
         for idx, spec in enumerate(hops_spec):
@@ -1357,14 +1589,28 @@ class ActivePathComputeFabric:
             else:
                 expected_role = str(stage.get("role", "relay_compute")).strip()
             if peer_url:
+                require_attestation = self.require_remote_attestations or spec.get("require_attestation", False)
+                if type(require_attestation) is not bool:
+                    raise ExternalBusError(f"Hop {hop_id!r} require_attestation must be boolean.")
                 res = self._call_remote_hop(
                     str(peer_url),
                     stage,
                     cur_payload,
                     hop_id,
+                    hop_index=idx,
                     auth_token=(str(auth_tok) if auth_tok else None),
                     ca_file=(str(hop_ca) if hop_ca else None),
+                    require_attestation=require_attestation,
+                    peer_id=(str(spec.get("peer_id")) if spec.get("peer_id") is not None else None),
+                    parent_capsule_digest=spec.get("parent_capsule_digest"),
+                    result_capsule_digest=spec.get("result_capsule_digest"),
                 )
+                if "_transport_attestation" in res:
+                    attestation = res.pop("_transport_attestation")
+                    res.pop("_transport_verification", None)
+                    res.pop("_remote_hop_receipt", None)
+                    remote_attestations.append({"hop_index": idx, "attestation": attestation})
+                    remote_hop_indices.append(idx)
             else:
                 res = execute_local_path_stage(
                     stage,
@@ -1436,10 +1682,29 @@ class ActivePathComputeFabric:
             "receipt_digest": domain_digest(PATH_RECEIPT_SCHEMA, receipt_body),
         }
         ver = verify_path_compute_receipt(receipt)
-        elapsed_ms = (time.perf_counter() - t0) * 1e3
-        return {
-            "elapsed_ms": round(elapsed_ms, 3),
+        response: dict[str, Any] = {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
             "output": cur_payload,
             "receipt": receipt,
             "verification": ver,
         }
+        if remote_attestations:
+            attested_body = {
+                "schema": ATTESTED_PATH_RECEIPT_SCHEMA,
+                "path_receipt": receipt,
+                "attestations": remote_attestations,
+                "remote_hop_indices": remote_hop_indices,
+            }
+            attested_receipt = {
+                **attested_body,
+                "receipt_digest": domain_digest(ATTESTED_PATH_RECEIPT_SCHEMA, attested_body),
+            }
+            attested_verification = verify_attested_path_compute_receipt(
+                attested_receipt,
+                trusted_reporters=self.trusted_reporters,
+                trusted_peers=self.trusted_peers,
+                expected_remote_hop_indices=remote_hop_indices,
+            )
+            response["attested_receipt"] = attested_receipt
+            response["attested_verification"] = attested_verification
+        return response

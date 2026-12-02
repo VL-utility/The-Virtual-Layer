@@ -140,6 +140,7 @@ from vl.data_ground import (
 )
 from vl.external_bus import (
     PATH_RECEIPT_SCHEMA,
+    ATTESTED_PATH_RECEIPT_SCHEMA,
     ActivePathComputeFabric,
     ExternalBusError,
     ExternalMemoryBus,
@@ -152,6 +153,7 @@ from vl.external_bus import (
     ProceduralExternalSpaceMount,
     execute_local_path_stage,
     verify_path_compute_receipt,
+    verify_attested_path_compute_receipt,
 )
 from vl.fabric import (
     BoundedIntentProjection,
@@ -289,17 +291,28 @@ from vl.net_guard import (
 from vl.attestation import (
     ATTESTATION_SCHEMA,
     CLAIM_SCHEMA,
+    REMOTE_HOP_CLAIM_SCHEMA,
+    REMOTE_HOP_RECEIPT_SCHEMA,
     TRANSPORT_SCHEMA,
     AttestationReplayStore,
     TransportAttestationError,
+    build_remote_hop_receipt,
     build_signed_hop_execution_claim,
+    build_signed_remote_hop_execution_claim,
     build_signed_transport_execution_attestation,
     transport_observation_from_response,
+    verify_remote_hop_receipt,
     verify_transport_execution_attestation,
+)
+
+from vl.attestation_identity import (
+    PersistentTransportIdentity,
+    TransportIdentityError,
 )
 
 __all__ = [
     "ATTESTATION_SCHEMA",
+    "ATTESTED_PATH_RECEIPT_SCHEMA",
     "AmbiguousBranchError",
     "AmbiguousGuardError",
     "AmbiguousObservationError",
@@ -312,6 +325,8 @@ __all__ = [
     "BoundedIntentProjection",
     "CandidateRealizer",
     "CLAIM_SCHEMA",
+    "REMOTE_HOP_CLAIM_SCHEMA",
+    "REMOTE_HOP_RECEIPT_SCHEMA",
     "CanonicalError",
     "CasQuantumRegister",
     "CausalKernelError",
@@ -395,6 +410,8 @@ __all__ = [
     "ThetaCayleyGround",
     "TransitSubstrateError",
     "TransportAttestationError",
+    "PersistentTransportIdentity",
+    "TransportIdentityError",
     "VIAgentIdentity",
     "VLDaemonClient",
     "VLDaemonHTTPServer",
@@ -499,6 +516,7 @@ __all__ = [
     "encode_vlkc_binary",
     "step_vlkc_binary_wasm",
     "transport_observation_from_response",
+    "verify_remote_hop_receipt",
     "verify_transport_execution_attestation",
     "verify_cross_interpreter_parity",
     "verify_key_state_capsule",
@@ -522,6 +540,7 @@ __all__ = [
     "ProceduralExternalSpaceMount",
     "execute_local_path_stage",
     "verify_path_compute_receipt",
+    "verify_attested_path_compute_receipt",
     "PureVirtualLayerEngine",
     "run_pure_vl_multi_substrate_showcase",
     "ActionPolicyProblem",
@@ -552,7 +571,9 @@ __all__ = [
     "ResolvedPin",
     "build_client_ssl_context",
     "build_server_ssl_context",
+    "build_remote_hop_receipt",
     "build_signed_hop_execution_claim",
+    "build_signed_remote_hop_execution_claim",
     "build_signed_transport_execution_attestation",
     "pinned_http_request",
     "resolve_and_pin_url",

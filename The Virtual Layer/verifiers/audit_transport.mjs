@@ -14,6 +14,8 @@ import {
 
 const ATTESTATION_SCHEMA = "vl.transport-execution-attestation.v1";
 const CLAIM_SCHEMA = "vl.transport-execution-claim.v1";
+const REMOTE_HOP_CLAIM_SCHEMA = "vl.transport-execution-claim.v2";
+const REMOTE_HOP_RECEIPT_SCHEMA = "vl.remote-path-hop-receipt.v1";
 const TRANSPORT_SCHEMA = "vl.transport-observation.v1";
 const HEX64 = /^[0-9a-f]{64}$/;
 const HEX128 = /^[0-9a-f]{128}$/;
@@ -44,8 +46,13 @@ function uint(value, label, minimum = 1) {
 }
 function signatureOk(pk, domain, digest, sig) {
   if (typeof sig !== "string" || !HEX128.test(sig)) return false;
-  const message = Buffer.from(canonicalJson({ [domain === "attestation" ? "attestation_digest" : "claim_digest"]: digest, domain:
-    domain === "attestation" ? "vl.transport-execution-attestation.sig.v1" : "vl.transport-execution-claim.sig.v1" }), "utf8");
+  const messageDomain = domain === "attestation"
+    ? "vl.transport-execution-attestation.sig.v1"
+    : domain === "claim-v2"
+      ? "vl.transport-execution-claim.v2.sig.v1"
+      : "vl.transport-execution-claim.sig.v1";
+  const messageKey = domain === "attestation" ? "attestation_digest" : "claim_digest";
+  const message = Buffer.from(canonicalJson({ [messageKey]: digest, domain: messageDomain }), "utf8");
   return verifyEd25519Hex(pk, message, sig);
 }
 
@@ -89,15 +96,25 @@ export function auditTransportExecutionAttestation(attestation, trustPolicy, opt
     throw new AuditError("Invalid local observer Ed25519 signature");
   }
 
-  const c = exactKeys(a.peer_claim, [
-    "schema", "peer_id", "public_key_hex", "request_id", "nonce", "hop_index",
-    "stage_id", "input_digest", "output_digest", "parent_capsule_digest",
-    "result_capsule_digest", "path_receipt_digest", "tls_server_cert_sha256",
-    "sequence", "issued_at_epoch_ms", "claim_digest", "signature_hex", "signature_scheme",
-  ], "peer claim");
-  if (c.schema !== CLAIM_SCHEMA || c.signature_scheme !== "ed25519-rfc8032") {
-    throw new AuditError("Unsupported peer claim schema or signature scheme");
-  }
+  const claimSchema = a.peer_claim?.schema;
+  const claimKeys = claimSchema === CLAIM_SCHEMA
+    ? [
+        "schema", "peer_id", "public_key_hex", "request_id", "nonce", "hop_index",
+        "stage_id", "input_digest", "output_digest", "parent_capsule_digest",
+        "result_capsule_digest", "path_receipt_digest", "tls_server_cert_sha256",
+        "sequence", "issued_at_epoch_ms", "claim_digest", "signature_hex", "signature_scheme",
+      ]
+    : claimSchema === REMOTE_HOP_CLAIM_SCHEMA
+      ? [
+          "schema", "peer_id", "public_key_hex", "request_id", "nonce", "hop_index",
+          "hop_id", "stage_id", "input_digest", "output_digest", "parent_capsule_digest",
+          "result_capsule_digest", "path_receipt_digest", "tls_server_cert_sha256",
+          "sequence", "issued_at_epoch_ms", "hop_receipt", "claim_digest", "signature_hex", "signature_scheme",
+        ]
+      : null;
+  if (!claimKeys) throw new AuditError("Unsupported peer claim schema");
+  const c = exactKeys(a.peer_claim, claimKeys, "peer claim");
+  if (c.signature_scheme !== "ed25519-rfc8032") throw new AuditError("Unsupported peer claim signature scheme");
   const peerId = str(c.peer_id, "peer_id");
   const peerPolicy = policy.trusted_peers[peerId];
   exactKeys(peerPolicy, ["public_key_hex", "tls_cert_sha256", "allowed_hosts", "allowed_ports"], "peer trust entry");
@@ -108,10 +125,39 @@ export function auditTransportExecutionAttestation(attestation, trustPolicy, opt
   const issuedAt = uint(c.issued_at_epoch_ms, "peer issued_at_epoch_ms");
   const hopIndex = uint(c.hop_index, "peer hop_index", 0);
   str(c.stage_id, "peer stage_id");
-  for (const field of ["input_digest", "output_digest", "result_capsule_digest", "path_receipt_digest", "tls_server_cert_sha256"]) {
+  for (const field of ["input_digest", "output_digest", "path_receipt_digest", "tls_server_cert_sha256"]) {
     sha(c[field], "peer." + field);
   }
   sha(c.parent_capsule_digest, "peer.parent_capsule_digest", true);
+  sha(c.result_capsule_digest, "peer.result_capsule_digest", claimSchema === REMOTE_HOP_CLAIM_SCHEMA);
+  if (claimSchema === REMOTE_HOP_CLAIM_SCHEMA) {
+    str(c.hop_id, "peer.hop_id");
+    const hopReceipt = exactKeys(c.hop_receipt, [
+      "schema", "request_id", "nonce", "hop_index", "hop_id", "stage_id",
+      "stage_digest", "input_digest", "output_digest", "op", "role",
+      "delta_ttl", "external_bytes_scanned", "emitted_bytes", "receipt_digest",
+    ], "remote hop receipt");
+    if (hopReceipt.schema !== REMOTE_HOP_RECEIPT_SCHEMA) throw new AuditError("Invalid remote hop receipt schema");
+    if (hopReceipt.request_id !== requestId || hopReceipt.nonce !== nonce ||
+        hopReceipt.hop_index !== hopIndex || hopReceipt.hop_id !== c.hop_id ||
+        hopReceipt.stage_id !== c.stage_id || hopReceipt.input_digest !== c.input_digest ||
+        hopReceipt.output_digest !== c.output_digest) {
+      throw new AuditError("Remote hop receipt challenge/stage/input/output binding mismatch");
+    }
+    for (const field of ["hop_id", "stage_id", "op", "role"]) str(hopReceipt[field], "hop_receipt." + field);
+    for (const field of ["stage_digest", "input_digest", "output_digest"]) sha(hopReceipt[field], "hop_receipt." + field);
+    if (hopReceipt.delta_ttl !== null && !Number.isSafeInteger(hopReceipt.delta_ttl)) {
+      throw new AuditError("hop_receipt.delta_ttl must be integer or null");
+    }
+    uint(hopReceipt.external_bytes_scanned, "hop_receipt.external_bytes_scanned", 0);
+    uint(hopReceipt.emitted_bytes, "hop_receipt.emitted_bytes", 0);
+    const receiptBody = { ...hopReceipt };
+    delete receiptBody.receipt_digest;
+    const receiptDigest = domainDigest(REMOTE_HOP_RECEIPT_SCHEMA, receiptBody);
+    if (hopReceipt.receipt_digest !== receiptDigest || c.path_receipt_digest !== receiptDigest) {
+      throw new AuditError("Remote hop receipt digest mismatch");
+    }
+  }
   if (options.expectedPathReceiptDigest !== undefined &&
       c.path_receipt_digest !== sha(options.expectedPathReceiptDigest, "expected_path_receipt_digest")) {
     throw new AuditError("path receipt digest mismatch");
@@ -120,9 +166,10 @@ export function auditTransportExecutionAttestation(attestation, trustPolicy, opt
   delete cBody.claim_digest;
   delete cBody.signature_hex;
   delete cBody.signature_scheme;
-  const cDigest = domainDigest(CLAIM_SCHEMA, cBody);
+  const cDigest = domainDigest(c.schema, cBody);
   if (c.claim_digest !== cDigest) throw new AuditError("Peer execution claim digest mismatch");
-  if (!signatureOk(peerPk, "claim", cDigest, c.signature_hex)) {
+  const signatureDomain = claimSchema === REMOTE_HOP_CLAIM_SCHEMA ? "claim-v2" : "claim";
+  if (!signatureOk(peerPk, signatureDomain, cDigest, c.signature_hex)) {
     throw new AuditError("Invalid peer execution Ed25519 signature");
   }
 
@@ -181,6 +228,7 @@ export function auditTransportExecutionAttestation(attestation, trustPolicy, opt
     input_digest: c.input_digest,
     output_digest: c.output_digest,
     path_receipt_digest: c.path_receipt_digest,
+    hop_id: c.hop_id ?? null,
     status: "PASS",
   };
 }

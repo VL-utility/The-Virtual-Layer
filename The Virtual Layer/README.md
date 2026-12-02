@@ -154,3 +154,8 @@ The Stage 10.1 conformance suite covers DNS rebinding, mixed public/private DNS 
 ## Stage 10.2 — Verifiable Transport and Execution Attestations
 
 Stage 10.2 adds two independent Ed25519 assertions per remote hop: the peer signs its execution claim, and the local transport observer signs the pinned TLS facts that it observed. The verifier binds both identities, the TLS certificate fingerprint, request nonce, input/output digests, capsule lineage, and path receipt digest under an external trust policy. A durable SQLite replay ledger advances both signer sequences atomically. The trust boundary, refusal semantics, replay limits, and standalone Python/Node auditors are documented in [TRANSPORT_EXECUTION_ATTESTATIONS.md](docs/TRANSPORT_EXECUTION_ATTESTATIONS.md).
+
+
+## Stage 10.3 — Live Attested Daemon Path Execution
+
+Remote path stages can now use a challenge-response protocol: callers issue one-time nonces; daemons consume them before execution and sign stage receipts with persistent Ed25519 identities; callers bind those claims to the actual pinned TLS connection and compose one attestation for every remote hop. Strict mode is runtime-enforceable and refuses missing or unverifiable claims. Identity persistence, rotation, trust-policy configuration, refusal semantics, and independent full-path Python/Node auditors are documented in [TRANSPORT_EXECUTION_PROTOCOL.md](docs/TRANSPORT_EXECUTION_PROTOCOL.md).
