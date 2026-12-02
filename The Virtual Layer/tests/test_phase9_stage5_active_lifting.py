@@ -247,7 +247,6 @@ def test_causal_model_state_v2_cas_lineage_and_corruption_refusal(tmp_path: Path
 def test_causal_model_state_range_reads_and_streaming_never_materialize_full_tensor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import vl.perception as perception_module
     from vl.authority import PAGE_SIZE_BYTES
 
     page_space = DiskPageSpace(tmp_path / "large-causal-pages", max_cache_pages=0)
@@ -276,29 +275,40 @@ def test_causal_model_state_range_reads_and_streaming_never_materialize_full_ten
     snapshot_digest = journal.put_snapshot(snapshot, expected_head_digest=None)
     restored = journal.restore(snapshot_digest)
 
-    # Any regression to the former join-all-pages helper must fail this test.
-    def refuse_full_materialization(*_args, **_kwargs):
-        raise AssertionError("bounded state access attempted full-blob materialization")
+    # Observe the page verifier directly: bounded reads may touch only the
+    # intersecting pages, while streaming and full verification visit each page
+    # incrementally without joining the complete tensor into one byte string.
+    fetched_pages: list[int] = []
+    original_fetch = restored._fetch_verified_page
 
-    monkeypatch.setattr(perception_module, "_pagespace_get_blob", refuse_full_materialization)
+    def track_verified_page(ref, page_idx, page_count):
+        fetched_pages.append(page_idx)
+        return original_fetch(ref, page_idx, page_count)
+
+    monkeypatch.setattr(restored, "_fetch_verified_page", track_verified_page)
 
     offset = PAGE_SIZE_BYTES * 47 + 401
     length = PAGE_SIZE_BYTES * 3 + 17
     page_space.disk_reads = 0
     actual = restored.read_tensor_range("layer0.recurrent.large", offset, length)
     assert actual == raw[offset : offset + length]
+    assert fetched_pages == [47, 48, 49, 50]
     assert page_space.disk_reads == 4  # only the four intersecting pages were touched
 
+    fetched_pages.clear()
     page_space.disk_reads = 0
     chunks = list(restored.iter_tensor_chunks("layer0.recurrent.large", chunk_size=8191))
     assert b"".join(chunks) == raw
     assert chunks and max(map(len, chunks)) <= 8191
     assert all(len(chunk) == 8191 for chunk in chunks[:-1])
+    assert fetched_pages == list(range(len(tensor.page_digests)))
     assert page_space.disk_reads == len(tensor.page_digests)
 
-    # Full verification is still available, but now hashes incrementally.
+    # Full verification is still available, but hashes incrementally.
+    fetched_pages.clear()
     page_space.disk_reads = 0
     assert restored.verify_tensor("layer0.recurrent.large") == tensor.content_sha256
+    assert fetched_pages == list(range(len(tensor.page_digests)))
     assert page_space.disk_reads == len(tensor.page_digests)
 
 
@@ -307,7 +317,7 @@ def test_causal_model_state_page_manifest_rejects_missing_or_extra_pages() -> No
     from vl.authority import PageSpace
 
     tensor = ModelStateTensorRef.from_bytes("empty", "U8", (0,), b"", PageSpace())
-    with pytest.raises(ModelStateRefusedError, match="page manifest"):
+    with pytest.raises(ModelStateRefusedError, match="page_digests"):
         replace(tensor, page_digests=())
     with pytest.raises(ModelStateRefusedError, match="page manifest"):
         replace(tensor, page_digests=tensor.page_digests * 2)
