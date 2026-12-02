@@ -1557,6 +1557,8 @@ class ActivePathComputeFabric:
         cur_input_dg = domain_digest("vl.path-payload.v1", cur_payload if cur_payload is not None else {})
         prev_hop_dg = GENESIS_DIGEST
         hop_records: list[dict[str, Any]] = []
+        remote_attestations: list[dict[str, Any]] = []
+        remote_hop_indices: list[int] = []
         ext_total = 0
 
         for idx, spec in enumerate(hops_spec):
@@ -1575,14 +1577,28 @@ class ActivePathComputeFabric:
             else:
                 expected_role = str(stage.get("role", "relay_compute")).strip()
             if peer_url:
+                require_attestation = self.require_remote_attestations or spec.get("require_attestation", False)
+                if type(require_attestation) is not bool:
+                    raise ExternalBusError(f"Hop {hop_id!r} require_attestation must be boolean.")
                 res = self._call_remote_hop(
                     str(peer_url),
                     stage,
                     cur_payload,
                     hop_id,
+                    hop_index=idx,
                     auth_token=(str(auth_tok) if auth_tok else None),
                     ca_file=(str(hop_ca) if hop_ca else None),
+                    require_attestation=require_attestation,
+                    peer_id=(str(spec.get("peer_id")) if spec.get("peer_id") is not None else None),
+                    parent_capsule_digest=spec.get("parent_capsule_digest"),
+                    result_capsule_digest=spec.get("result_capsule_digest"),
                 )
+                if "_transport_attestation" in res:
+                    attestation = res.pop("_transport_attestation")
+                    res.pop("_transport_verification", None)
+                    res.pop("_remote_hop_receipt", None)
+                    remote_attestations.append({"hop_index": idx, "attestation": attestation})
+                    remote_hop_indices.append(idx)
             else:
                 res = execute_local_path_stage(
                     stage,
@@ -1654,10 +1670,29 @@ class ActivePathComputeFabric:
             "receipt_digest": domain_digest(PATH_RECEIPT_SCHEMA, receipt_body),
         }
         ver = verify_path_compute_receipt(receipt)
-        elapsed_ms = (time.perf_counter() - t0) * 1e3
-        return {
-            "elapsed_ms": round(elapsed_ms, 3),
+        response: dict[str, Any] = {
+            "elapsed_ms": round((time.perf_counter() - t0) * 1e3, 3),
             "output": cur_payload,
             "receipt": receipt,
             "verification": ver,
         }
+        if remote_attestations:
+            attested_body = {
+                "schema": ATTESTED_PATH_RECEIPT_SCHEMA,
+                "path_receipt": receipt,
+                "attestations": remote_attestations,
+                "remote_hop_indices": remote_hop_indices,
+            }
+            attested_receipt = {
+                **attested_body,
+                "receipt_digest": domain_digest(ATTESTED_PATH_RECEIPT_SCHEMA, attested_body),
+            }
+            attested_verification = verify_attested_path_compute_receipt(
+                attested_receipt,
+                trusted_reporters=self.trusted_reporters,
+                trusted_peers=self.trusted_peers,
+                expected_remote_hop_indices=remote_hop_indices,
+            )
+            response["attested_receipt"] = attested_receipt
+            response["attested_verification"] = attested_verification
+        return response
