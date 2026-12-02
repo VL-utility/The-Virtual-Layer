@@ -121,7 +121,7 @@ def audit_transport_execution_attestation(
     peer_id = _str(c["peer_id"], "peer_id")
     peer_policy = peers.get(peer_id)
     if not isinstance(peer_policy, Mapping) or set(peer_policy) != {
-        "public_key_hex", "tls_cert_sha256", "allowed_hosts"
+        "public_key_hex", "tls_cert_sha256", "allowed_hosts", "allowed_ports"
     }:
         raise AuditError("Peer is not pinned by the external trust policy.")
     peer_pk = _sha(c["public_key_hex"], "peer public_key_hex")
@@ -172,6 +172,9 @@ def audit_transport_execution_attestation(
     _uint(t["port"], "transport.port")
     if t["port"] > 65535:
         raise AuditError("Observed port is outside TCP range.")
+    allowed_ports = peer_policy["allowed_ports"]
+    if not isinstance(allowed_ports, list) or t["port"] not in allowed_ports:
+        raise AuditError("Observed TCP port is not allowed for this peer.")
     if type(t["http_status"]) is not int or not 200 <= t["http_status"] < 300:
         raise AuditError("Non-success HTTP status cannot attest successful execution.")
     if t["tls_hostname_verified"] is not True:
