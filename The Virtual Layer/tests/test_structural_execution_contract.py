@@ -270,14 +270,37 @@ def test_structural_execution_receipt_passes_independent_python_and_javascript_a
     import sys
     from pathlib import Path
 
-    observation, summary, refinement, capsule, path_result = _fixture()
-    receipt = compose_structural_execution(
-        execution_id="fixture.structural-execution.cross-audit",
+    observation, summary, refinement, capsule, _path_result = _fixture()
+    execution_id = "fixture.structural-execution.cross-audit"
+    cross_audit_input = structural_execution_path_input(
+        execution_id=execution_id,
         observation=observation,
         observer_summary=summary,
         refinement_certificate=refinement,
         capsule=capsule,
-        path_result=path_result,
+    )
+    cross_audit_fabric = ActivePathComputeFabric(ExternalMemoryBus(max_local_bytes=4096))
+    cross_audit_path = cross_audit_fabric.execute_pipeline(
+        [
+            {
+                "hop_id": "cross-audit-capsule-step",
+                "stage": {
+                    "op": "capsule_step",
+                    "delta_steps": 23,
+                    "interpreter": "python",
+                },
+            }
+        ],
+        pipeline_id="fixture.structural-execution.cross-audit-path",
+        initial_input=cross_audit_input,
+    )
+    receipt = compose_structural_execution(
+        execution_id=execution_id,
+        observation=observation,
+        observer_summary=summary,
+        refinement_certificate=refinement,
+        capsule=capsule,
+        path_result=cross_audit_path,
     )
     workspace = Path(__file__).resolve().parents[1]
     bundle_path = tmp_path / "structural-execution-receipt.json"
