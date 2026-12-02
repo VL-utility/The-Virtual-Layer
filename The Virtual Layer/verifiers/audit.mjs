@@ -715,9 +715,38 @@ export async function auditWasmNucleus(wasmPath, numRandom = 1000) {
     if (wasmHex !== refHex) {
       throw new AuditError(`WASM SHA-256 mismatch at len ${msgLen}: ${wasmHex} != ${refHex}`);
     }
+
+    // 4. Periodic Rule 90 Frobenius-navigation parity.
+    if (typeof exp.vl_wasm_rule90_navigate_u8 !== "function") {
+      throw new AuditError("WASM nucleus missing vl_wasm_rule90_navigate_u8 export");
+    }
+    const nCells = Number((nextU64() % 257n) + 1n);
+    const initialCells = Buffer.alloc(nCells);
+    for (let j = 0; j < nCells; j++) {
+      initialCells[j] = Number(nextU64() & 1n);
+    }
+    const rule90Steps = nextU64() % 64n;
+    const expectedCells = Buffer.from(initialCells);
+    for (let tick = 0; tick < Number(rule90Steps); tick++) {
+      const nextCells = Buffer.alloc(nCells);
+      for (let j = 0; j < nCells; j++) {
+        nextCells[j] =
+          expectedCells[(j + nCells - 1) % nCells] ^
+          expectedCells[(j + 1) % nCells];
+      }
+      nextCells.copy(expectedCells);
+    }
+    mem.set(initialCells, inPtr);
+    if (exp.vl_wasm_rule90_navigate_u8(nCells, rule90Steps) !== 0) {
+      throw new AuditError("WASM Rule 90 rejected a valid periodic-ring input");
+    }
+    const actualCells = Buffer.from(mem.subarray(inPtr, inPtr + nCells));
+    if (!actualCells.equals(expectedCells)) {
+      throw new AuditError(`WASM Rule 90 mismatch at iter ${i}, n=${nCells}, steps=${rule90Steps}`);
+    }
   }
 
-  // 4. Universal Key State Capsule (`VLKC` v1) cross-substrate WASM verification
+  // 5. Universal Key State Capsule (`VLKC` v1) cross-substrate WASM verification
   if (typeof exp.vl_wasm_capsule_out_ptr !== "function" || typeof exp.vl_wasm_capsule_step !== "function") {
     throw new AuditError("WASM nucleus missing vl_wasm_capsule_step / vl_wasm_capsule_out_ptr exports");
   }
