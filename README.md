@@ -64,3 +64,10 @@ The implementation couples active Structural Vision, external-memory navigation,
 ## Stage 10.1 Network Trust Boundary
 
 The external-memory and path-compute boundary now uses post-DNS IP pinning, strict address admissibility, TLS hostname verification, optional mutual TLS, and authenticated daemon federation. This hardens the transport that carries path-compute work; it complements rather than replaces the cryptographic hop receipt. See [Stage 10.1 network trust boundary](The%20Virtual%20Layer/docs/STAGE10_NETWORK_TRUST_BOUNDARY.md).
+
+## Stage 10.4 Transport Trust Lifecycle
+
+Peer trust is now represented as signed, versioned state rather than a collection of manually maintained key and certificate-pin literals. Dual-signed peer-key transitions bind the retiring and replacement Ed25519 keys, TLS certificate-pin continuity, the transition predecessor, and the signing-sequence floor. An externally anchored authority signs each canonical trust-registry version. The durable local registry store rejects stale or forked versions, identity-history rewrites, sequence rollback, silent peer removal, and revocation reversal. Verified active entries project directly into the existing Stage 10.3 `trusted_execution_peers` policy shape, including sequence-floor and high-water enforcement in live verification and both standalone auditors. See [Transport Trust Lifecycle](The%20Virtual%20Layer/docs/TRANSPORT_TRUST_LIFECYCLE.md).
+
+The E-CPU recovery-lineage implementation is the design reference for the next trust-continuity layer: independent durable authorities must anchor registry digests before the project can claim protection against rollback of the entire local trust store. Stage 10.4 does not claim distributed consensus, automatic live policy reload, or hardware-backed key custody.
+

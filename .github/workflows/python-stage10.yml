@@ -1,10 +1,14 @@
-name: Python Stage 10 Network Boundary Verification
+name: Python Stage 10 Trust Lifecycle Verification
 
 on:
   push:
     paths:
       - "The Virtual Layer/python/vl/attestation.py"
       - "The Virtual Layer/python/vl/attestation_identity.py"
+      - "The Virtual Layer/python/vl/trust_lifecycle.py"
+      - "The Virtual Layer/tests/test_transport_trust_lifecycle.py"
+      - "The Virtual Layer/docs/TRANSPORT_TRUST_LIFECYCLE.md"
+      - "The Virtual Layer/python/vl/__init__.py"
       - "The Virtual Layer/verifiers/audit_attested_path.py"
       - "The Virtual Layer/verifiers/audit_attested_path.mjs"
       - "The Virtual Layer/tests/test_transport_execution_protocol.py"
@@ -22,6 +26,10 @@ on:
   pull_request:
     paths:
       - "The Virtual Layer/python/vl/attestation_identity.py"
+      - "The Virtual Layer/python/vl/trust_lifecycle.py"
+      - "The Virtual Layer/tests/test_transport_trust_lifecycle.py"
+      - "The Virtual Layer/docs/TRANSPORT_TRUST_LIFECYCLE.md"
+      - "The Virtual Layer/python/vl/__init__.py"
       - "The Virtual Layer/verifiers/audit_attested_path.py"
       - "The Virtual Layer/verifiers/audit_attested_path.mjs"
       - "The Virtual Layer/tests/test_transport_execution_protocol.py"
@@ -44,7 +52,7 @@ permissions:
 
 jobs:
   phase10:
-    name: Stage 10.3 live execution attestation and Stage 10.1/10.2 regression verification
+    name: Stage 10.4 trust lifecycle plus Stage 10.1/10.2/10.3 regression verification
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -79,4 +87,5 @@ jobs:
             tests/test_observer_refinement.py \
             tests/test_structural_execution_contract.py \
             tests/test_transport_execution_attestations.py \
-            tests/test_transport_execution_protocol.py
+            tests/test_transport_execution_protocol.py \
+            tests/test_transport_trust_lifecycle.py

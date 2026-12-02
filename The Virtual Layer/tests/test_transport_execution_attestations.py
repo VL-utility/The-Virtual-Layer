@@ -92,6 +92,9 @@ def _fixture(sequence: int = 1):
                 "tls_cert_sha256": CERT_PIN,
                 "allowed_hosts": ["worker.example.test"],
                 "allowed_ports": [443],
+                "generation": 1,
+                "sequence_floor": 1,
+                "last_sequence": 0,
             }
         },
     }
@@ -376,3 +379,67 @@ def test_pinned_http_response_captures_actual_tls_peer_facts(tmp_path: Path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_trust_lifecycle_sequence_floor_is_enforced_by_runtime_and_both_auditors(tmp_path: Path):
+    below_floor, policy = _fixture(sequence=7)
+    peer_policy = policy["trusted_peers"]["worker-east"]
+    peer_policy.update({"generation": 2, "sequence_floor": 8, "last_sequence": 7})
+
+    with pytest.raises(TransportAttestationError, match="sequence.*floor|high-water"):
+        verify_transport_execution_attestation(
+            below_floor,
+            trusted_reporters=policy["trusted_reporters"],
+            trusted_peers=policy["trusted_peers"],
+            now_epoch_ms=NOW_MS,
+        )
+
+    # The first valid sequence under the transitioned identity is accepted.
+    at_floor, _ = _fixture(sequence=8)
+    verified = verify_transport_execution_attestation(
+        at_floor,
+        trusted_reporters=policy["trusted_reporters"],
+        trusted_peers=policy["trusted_peers"],
+        now_epoch_ms=NOW_MS,
+    )
+    assert verified["peer_sequence"] == 8
+
+    bundle_path = tmp_path / "below-floor-attestation.json"
+    policy_path = tmp_path / "below-floor-trust.json"
+    bundle_path.write_text(json.dumps(below_floor, sort_keys=True), encoding="utf-8")
+    policy_path.write_text(json.dumps(policy, sort_keys=True), encoding="utf-8")
+
+    py_result = subprocess.run(
+        [
+            sys.executable,
+            str(WORKSPACE_ROOT / "verifiers" / "audit_transport.py"),
+            "--bundle", str(bundle_path),
+            "--trust-policy", str(policy_path),
+            "--nonce", NONCE,
+            "--request-id", REQUEST_ID,
+            "--path-receipt", PATH_DG,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    js_result = subprocess.run(
+        [
+            node_bin,
+            str(WORKSPACE_ROOT / "verifiers" / "audit_transport.mjs"),
+            "--bundle", str(bundle_path),
+            "--trust-policy", str(policy_path),
+            "--nonce", NONCE,
+            "--request-id", REQUEST_ID,
+            "--path-receipt", PATH_DG,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert py_result.returncode != 0
+    assert js_result.returncode != 0
+    assert "floor" in py_result.stderr.lower() or "high-water" in py_result.stderr.lower()
+    assert "floor" in js_result.stderr.lower() or "high-water" in js_result.stderr.lower()

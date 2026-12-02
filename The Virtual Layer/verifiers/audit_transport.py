@@ -129,9 +129,15 @@ def audit_transport_execution_attestation(
         raise AuditError("Unsupported peer claim signature scheme.")
     peer_id = _str(c["peer_id"], "peer_id")
     peer_policy = peers.get(peer_id)
-    if not isinstance(peer_policy, Mapping) or set(peer_policy) != {
+    required_peer_fields = {
         "public_key_hex", "tls_cert_sha256", "allowed_hosts", "allowed_ports"
-    }:
+    }
+    optional_peer_fields = {"generation", "sequence_floor", "last_sequence"}
+    if (
+        not isinstance(peer_policy, Mapping)
+        or not required_peer_fields.issubset(peer_policy)
+        or set(peer_policy) - required_peer_fields - optional_peer_fields
+    ):
         raise AuditError("Peer is not pinned by the external trust policy.")
     peer_pk = _sha(c["public_key_hex"], "peer public_key_hex")
     if peer_policy["public_key_hex"] != peer_pk:
@@ -139,6 +145,12 @@ def audit_transport_execution_attestation(
     if c["request_id"] != request_id or c["nonce"] != nonce:
         raise AuditError("Peer claim is not bound to this request and nonce.")
     peer_sequence = _uint(c["sequence"], "peer sequence")
+    sequence_floor = _uint(peer_policy.get("sequence_floor", 1), "peer sequence_floor")
+    last_sequence = _uint(peer_policy.get("last_sequence", 0), "peer last_sequence", minimum=0)
+    if peer_sequence < max(sequence_floor, last_sequence + 1):
+        raise AuditError("Peer sequence is below the trust lifecycle floor or high-water mark.")
+    if "generation" in peer_policy:
+        _uint(peer_policy["generation"], "peer generation")
     issued_at = _uint(c["issued_at_epoch_ms"], "peer issued_at_epoch_ms")
     hop_index = _uint(c["hop_index"], "peer hop_index", minimum=0)
     _str(c["stage_id"], "peer stage_id")
