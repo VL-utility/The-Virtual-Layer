@@ -143,7 +143,7 @@ class TrustContinuityMembership:
             self.quorum_size, "quorum_size", minimum=1
         )
         if selected > len(members) or 2 * selected <= len(members):
-            raise TrustContinuityError("quorum_size must be a strict majority (2q > N) and q <= N.")
+            raise TrustContinuityError("quorum_size must satisfy the strict-majority rule (2q > N) and q <= N.")
         object.__setattr__(self, "member_ids", members)
         object.__setattr__(self, "member_public_keys", MappingProxyType(keys))
         object.__setattr__(self, "registry_authority_public_key_hex", registry_root_key)
