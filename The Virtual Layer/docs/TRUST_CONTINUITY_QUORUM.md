@@ -24,6 +24,7 @@ The public API is in `vl.trust_continuity`.
 
 - lineage ID and registry ID;
 - one configured coordinator identity;
+- the separately trusted registry-authority ID and Ed25519 public key;
 - sorted, unique authority member IDs;
 - one externally provisioned Ed25519 public key per member;
 - a strict-majority quorum size `q`, satisfying `2q > N`.
@@ -50,8 +51,15 @@ A proposal binds:
 - new registry digest;
 - fixed coordinator identity.
 
-Every participant checks that the proposal is exactly its local committed
-generation plus one and extends its local head digest.
+Every proposal carries the complete signed registry document, not just its
+digest. Each participant independently verifies that document against the
+registry-authority root pinned in the fixed membership, checks its registry ID,
+version, and content digest, and checks that the proposal is exactly its local
+committed generation plus one and extends its local head digest. Registry
+validity is checked at prepare and again at commit; historical journal replay
+verifies the original authority signature without requiring an expired
+historical registry to remain current. The coordinator is therefore not the
+only participant validating the document it asks the quorum to anchor.
 
 Before returning a vote, each participant persists a signed prepare event in
 its own journal. The journal refuses a different proposal at an already
@@ -185,6 +193,8 @@ additional independent trust root, trusted monotonic hardware, external
 transparency witness, or cross-domain checkpoint.
 
 The Stage 10.4 registry authority and the Stage 10.5 continuity authorities are
-separate roles. A registry signature authorizes the contents of a registry;
-the continuity quorum establishes that a particular signed registry became
-the committed lineage head.
+separate roles. The registry-authority root is pinned inside the continuity
+membership and cannot be silently changed within that lineage. A registry
+signature authorizes the contents of a registry; the continuity quorum
+establishes that a particular signed registry became the committed lineage
+head.
