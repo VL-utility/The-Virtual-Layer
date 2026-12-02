@@ -72,3 +72,22 @@ The evidence is bounded and explicit: refinement is finite over the supplied
 observation units; source content remains external and content-addressed; path
 computation remains responsible for its own hop receipt; and a successful envelope
 does not imply unseen-state or global correctness.
+
+## Independent audit boundary
+
+Both standalone auditors accept a receipt with
+`python verifiers/audit.py --bundle <receipt.json>` and
+`node verifiers/audit.mjs --bundle <receipt.json>`. They independently check the
+outer receipt digest, source-reference digest, observer commitment, capsule schema
+and digest, path hop chain, path input/output commitments, context binding,
+capsule-parent link, and refusal semantics. A cross-language regression test requires
+both implementations to return the same receipt and result-capsule digests.
+
+The standalone auditors validate the finite-refinement reference metadata and digest
+format, but cannot replay the certificate rows unless the original certificate artifact
+is supplied. Likewise, they verify the capsule transition's structural lineage, not
+the domain-specific arithmetic performed by every possible capsule substrate. The
+Python receiver verifier additionally replays the declared capsule navigation against
+the input capsule and checks that it produces the embedded result capsule. This
+separates portable receipt auditing from full source/certificate replay and execution
+replay; a `PASS` from the standalone auditors is not a claim about unseen source states.
