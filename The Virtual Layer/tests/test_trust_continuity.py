@@ -13,7 +13,7 @@ import time
 import pytest
 
 from vl.attestation_identity import PersistentTransportIdentity
-from vl.canonical import Ed25519Keypair
+from vl.canonical import Ed25519Keypair, canonical_bytes, domain_digest
 from vl.trust_continuity import (
     DurableTrustAuthority,
     TrustCommitDecision,
@@ -21,6 +21,7 @@ from vl.trust_continuity import (
     TrustContinuityError,
     TrustContinuityMembership,
     TrustContinuityProposal,
+    TrustContinuityProof,
     TrustPrepareCertificate,
     TrustPrepareVote,
     verify_trust_continuity_proof,
@@ -552,3 +553,46 @@ def test_proposal_detaches_and_freezes_registry_document_and_binds_predecessor(t
     )
     with pytest.raises(TrustContinuityError, match="predecessor"):
         authorities[MEMBERS[0]].prepare(bad_predecessor)
+
+
+def test_commit_decision_from_nonvoting_member_cannot_complete_a_certificate(tmp_path: Path):
+    membership, authorities, _ = _cluster(tmp_path)
+    registry = _registry(1, None)
+    proposal = _proposal(membership, registry)
+    vote_a = authorities[MEMBERS[0]].prepare(proposal)
+    vote_b = authorities[MEMBERS[1]].prepare(proposal)
+    certificate = TrustPrepareCertificate(membership.digest, proposal.digest, (vote_a, vote_b))
+
+    decision_a = authorities[MEMBERS[0]].commit(proposal, certificate)
+    # C is a configured member and can sign arbitrary bytes with its own key,
+    # but it did not durably prepare and is not in this certificate's voter set.
+    body = {
+        "schema": "vl.transport-trust-continuity-commit-decision.v1",
+        "member_id": MEMBERS[2],
+        "proposal_digest": proposal.digest,
+        "generation": proposal.generation,
+        "registry_digest": proposal.registry_digest,
+        "certificate_digest": certificate.digest,
+        "authority_sequence": 500,
+    }
+    decision_digest = domain_digest(body["schema"], body)
+    signature = authorities[MEMBERS[2]].identity.keypair.sign(
+        canonical_bytes({
+            "domain": "vl.transport-trust-continuity.commit.sig.v1",
+            "payload_digest": decision_digest,
+        })
+    )
+    forged_decision = TrustCommitDecision(
+        member_id=MEMBERS[2],
+        proposal_digest=proposal.digest,
+        generation=proposal.generation,
+        registry_digest=proposal.registry_digest,
+        certificate_digest=certificate.digest,
+        authority_sequence=500,
+        signature_hex=signature,
+    )
+    forged_proof = TrustContinuityProof(
+        proposal, certificate, (decision_a, forged_decision)
+    )
+    with pytest.raises(TrustContinuityError, match="voting member"):
+        verify_trust_continuity_proof(forged_proof, membership=membership)
