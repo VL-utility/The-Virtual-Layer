@@ -851,6 +851,7 @@ class VLDaemonHTTPServer:
         ssl_cafile: str | Path | None = None,
         require_client_cert: bool = False,
         ssl_context: ssl.SSLContext | None = None,
+        attestation_tls_cert_sha256: str | None = None,
     ) -> None:
         if type(host) is not str:
             raise ValueError("host must be a string.")
@@ -872,6 +873,26 @@ class VLDaemonHTTPServer:
             if ssl_keyfile is not None or require_client_cert:
                 raise ValueError("ssl_keyfile / require_client_cert requires ssl_certfile or ssl_context.")
             self._ssl_context = None
+
+        if self._ssl_context is None:
+            if attestation_tls_cert_sha256 is not None:
+                raise ValueError("attestation_tls_cert_sha256 requires HTTPS server TLS.")
+            effective_tls_pin = None
+        elif ssl_context is not None:
+            if attestation_tls_cert_sha256 is not None and re.fullmatch(
+                r"[0-9a-f]{64}", attestation_tls_cert_sha256
+            ) is None:
+                raise ValueError("attestation_tls_cert_sha256 must be lowercase SHA-256 hex.")
+            # A caller-supplied SSLContext may use an opaque certificate source; require its pin out of band.
+            effective_tls_pin = attestation_tls_cert_sha256
+        else:
+            pem_text = Path(ssl_certfile).read_text(encoding="ascii")
+            der_cert = ssl.PEM_cert_to_DER_cert(pem_text)
+            calculated_pin = hashlib.sha256(der_cert).hexdigest()
+            if attestation_tls_cert_sha256 is not None and attestation_tls_cert_sha256 != calculated_pin:
+                raise AuthorityRefusedError("Configured attestation TLS pin does not match ssl_certfile.")
+            effective_tls_pin = calculated_pin
+        self.runtime.set_transport_tls_certificate_pin(effective_tls_pin)
         self._validate_bind_policy()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -1039,7 +1060,13 @@ class VLDaemonHTTPServer:
                     elif path == "/v1/ext/mount":
                         self._send_json(200, rt.mount_external_space(body))
                     elif path == "/v1/path/execute":
-                        self._send_json(200, rt.execute_path_compute(body))
+                        self._send_json(
+                            200,
+                            rt.execute_path_compute(
+                                body,
+                                transport_is_tls=isinstance(self.connection, ssl.SSLSocket),
+                            ),
+                        )
                     elif path == "/v1/capsule/navigate":
                         self._send_json(200, rt.navigate_capsule(body))
                     elif path == "/v1/stream/scan":
