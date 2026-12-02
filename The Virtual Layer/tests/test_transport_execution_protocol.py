@@ -7,6 +7,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import time
 from urllib.parse import urlparse
 
@@ -282,7 +283,7 @@ def test_live_daemon_path_hop_requires_and_verifies_peer_execution_attestation(t
                 peer_id=peer_runtime.transport_identity.peer_id,
             )
     finally:
-        peer_server.stop_background()
+        peer_server.stop()
 
 
 def test_strict_remote_hops_refuse_http_and_untrusted_peer(tmp_path: Path):
