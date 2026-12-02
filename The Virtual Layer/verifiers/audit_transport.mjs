@@ -117,11 +117,24 @@ export function auditTransportExecutionAttestation(attestation, trustPolicy, opt
   if (c.signature_scheme !== "ed25519-rfc8032") throw new AuditError("Unsupported peer claim signature scheme");
   const peerId = str(c.peer_id, "peer_id");
   const peerPolicy = policy.trusted_peers[peerId];
-  exactKeys(peerPolicy, ["public_key_hex", "tls_cert_sha256", "allowed_hosts", "allowed_ports"], "peer trust entry");
+  exactKeys(peerPolicy, [
+    "public_key_hex", "tls_cert_sha256", "allowed_hosts", "allowed_ports",
+    "generation", "sequence_floor", "last_sequence",
+  ].filter((key) => Object.hasOwn(peerPolicy ?? {}, key)), "peer trust entry");
+  if (!peerPolicy || typeof peerPolicy !== "object" ||
+      ["public_key_hex", "tls_cert_sha256", "allowed_hosts", "allowed_ports"].some((key) => !Object.hasOwn(peerPolicy, key))) {
+    throw new AuditError("Peer is not pinned by the external trust policy");
+  }
   const peerPk = sha(c.public_key_hex, "peer public_key_hex");
   if (peerPolicy.public_key_hex !== peerPk) throw new AuditError("Peer signing key does not match trust anchor");
   if (c.request_id !== requestId || c.nonce !== nonce) throw new AuditError("Peer claim is not bound to this request and nonce");
   const peerSequence = uint(c.sequence, "peer sequence");
+  const sequenceFloor = uint(peerPolicy.sequence_floor ?? 1, "peer sequence_floor");
+  const lastSequence = uint(peerPolicy.last_sequence ?? 0, "peer last_sequence", 0);
+  if (peerSequence < Math.max(sequenceFloor, lastSequence + 1)) {
+    throw new AuditError("Peer sequence is below the trust lifecycle floor or high-water mark");
+  }
+  if (Object.hasOwn(peerPolicy, "generation")) uint(peerPolicy.generation, "peer generation");
   const issuedAt = uint(c.issued_at_epoch_ms, "peer issued_at_epoch_ms");
   const hopIndex = uint(c.hop_index, "peer hop_index", 0);
   str(c.stage_id, "peer stage_id");
