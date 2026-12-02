@@ -277,6 +277,15 @@ from vl.execution_contract import (
     verify_structural_execution_receipt,
 )
 
+from vl.net_guard import (
+    PinnedHttpResponse,
+    ResolvedPin,
+    build_client_ssl_context,
+    build_server_ssl_context,
+    pinned_http_request,
+    resolve_and_pin_url,
+)
+
 __all__ = [
     "AmbiguousBranchError",
     "AmbiguousGuardError",
@@ -520,4 +529,10 @@ __all__ = [
     "record_structural_execution_refusal",
     "structural_execution_path_input",
     "verify_structural_execution_receipt",
+    "PinnedHttpResponse",
+    "ResolvedPin",
+    "build_client_ssl_context",
+    "build_server_ssl_context",
+    "pinned_http_request",
+    "resolve_and_pin_url",
 ]
