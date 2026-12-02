@@ -130,3 +130,16 @@ Restored causal tensors are stored as immutable 4 KiB content-addressed pages. A
 ## Ordered floating-point accumulation policy
 
 The native `vl_policy_linear_f32` C ABI is versioned by `vl_policy_linear_f32_abi_version` and exposes four explicit accumulation policies: F32 fused multiply-add, F32 separately rounded multiply/add, F64 fused multiply-add, and F64 separately rounded multiply/add. Every policy processes features in increasing index order and rounds the final result to F32. The kernel refuses unsupported modes, invalid dimensions or pointer spans, output/input aliasing, and non-finite operands or intermediates. These are distinct floating-point execution policies, not claims of exact-rational accumulation.
+
+## Compositional Structural Execution Contract
+
+The `vl.execution_contract` module binds source-linked Structural Observations,
+native streaming-observer state, finite refinement certificates, Key State Capsules,
+and cryptographically chained path computation into a single
+`vl.structural-execution-receipt.v1`. The receiver checks that the first path hop
+consumes the committed evidence and capsule, and that the returned capsule is a
+verified child of the input capsule. Refused and unresolved execution are explicit
+terminal receipts with no fabricated output. The observation graph and finite
+refinement certificate remain content-addressed evidence and can be replayed by
+supplying those artifacts to the verifier. See
+[STRUCTURAL_EXECUTION_CONTRACT.md](docs/STRUCTURAL_EXECUTION_CONTRACT.md).
