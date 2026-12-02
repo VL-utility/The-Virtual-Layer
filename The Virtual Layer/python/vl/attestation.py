@@ -338,6 +338,9 @@ def verify_transport_execution_attestation(
         raise TransportAttestationError("Observed pinned IP is malformed.") from exc
     if type(t["port"]) is not int or not 1 <= t["port"] <= 65535:
         raise TransportAttestationError("Observed port is invalid.")
+    allowed_ports = peer_policy.get("allowed_ports")
+    if not isinstance(allowed_ports, (list, tuple, set)) or t["port"] not in allowed_ports:
+        raise TransportAttestationError("Observed TCP port is not allowed for this peer.")
     if type(t["http_status"]) is not int or not 200 <= t["http_status"] < 300:
         raise TransportAttestationError("Non-success HTTP response cannot attest successful execution.")
     if t["tls_hostname_verified"] is not True:
