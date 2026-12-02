@@ -489,14 +489,16 @@ def _verify_decision(
     certificate: TrustPrepareCertificate,
     membership: TrustContinuityMembership,
 ) -> None:
+    certificate_members = {vote.member_id for vote in certificate.votes}
     if (
         decision.member_id not in membership.member_ids
+        or decision.member_id not in certificate_members
         or decision.proposal_digest != proposal.digest
         or decision.generation != proposal.generation
         or decision.registry_digest != proposal.registry_digest
         or decision.certificate_digest != certificate.digest
     ):
-        raise TrustContinuityError("Commit decision does not match the certified registry proposal.")
+        raise TrustContinuityError("Commit decision does not match a voting member of the certified registry proposal.")
     msg = _sig_message(_COMMIT_DOMAIN, domain_digest(COMMIT_DECISION_SCHEMA, decision.body()))
     if not ed25519_verify(membership.member_public_keys[decision.member_id], msg, decision.signature_hex):
         raise TrustContinuityError(f"Commit decision signature is invalid for member {decision.member_id}.")
@@ -921,7 +923,7 @@ def _verify_head_snapshot(
         raise TrustContinuityError("Authority head is outside the configured membership.")
     generation = _uint(item["generation"], "head generation")
     registry_digest = _sha(item["registry_digest"], "head registry_digest")
-    _uint(item["authority_sequence"], "head authority_sequence", minimum=1)
+    head_sequence = _uint(item["authority_sequence"], "head authority_sequence", minimum=1)
     body = {key: value for key, value in item.items() if key != "signature_hex"}
     digest = domain_digest(HEAD_SCHEMA, body)
     signature = item["signature_hex"]
@@ -947,6 +949,8 @@ def _verify_head_snapshot(
     _verify_decision(decision, proposal, certificate, membership)
     if decision.member_id != member:
         raise TrustContinuityError("Authority head includes another member's commit decision.")
+    if head_sequence <= decision.authority_sequence:
+        raise TrustContinuityError("Authority head sequence does not follow its durable commit decision.")
     return generation, registry_digest, proposal, certificate, decision
 
 
