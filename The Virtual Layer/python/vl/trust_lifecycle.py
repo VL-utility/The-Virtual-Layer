@@ -279,7 +279,7 @@ def verify_peer_key_transition(
     if not ed25519_verify(old_key, old_message, item["previous_key_signature_hex"]):
         raise TransportTrustLifecycleError("Retiring peer key did not authorize the transition.")
     if not ed25519_verify(new_key, new_message, item["next_key_signature_hex"]):
-        raise TransportTrustLifecycleError("Replacement peer key did not prove possession.")
+        raise TransportTrustLifecycleError("Replacement peer-key signature did not prove possession.")
     return {
         "peer_id": peer,
         "generation": next_generation,
@@ -777,8 +777,13 @@ def trusted_execution_peers_from_registry(
     now_epoch_ms: int | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Project only verified active peers into VLDaemonRuntime's existing trust-policy shape."""
+    # verify_signed_trust_registry returns an annotated in-memory result
+    # ("verified": True). Remove that annotation before strict wire-schema
+    # re-validation; never permit it as an additional serialized field.
+    wire_registry = dict(registry)
+    wire_registry.pop("verified", None)
     verified = verify_signed_trust_registry(
-        registry,
+        wire_registry,
         trusted_authority_id=trusted_authority_id,
         trusted_authority_public_key_hex=trusted_authority_public_key_hex,
         now_epoch_ms=now_epoch_ms,
