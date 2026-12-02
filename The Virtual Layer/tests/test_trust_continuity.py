@@ -136,7 +136,6 @@ def test_quorum_seals_signed_registry_and_restores_exact_high_water_after_restar
         now_epoch_ms=NOW + 1_200,
     )
     assert proof_v2.proposal.generation == 2
-    store.install_registry if False else None
     coordinator.install_registry(
         store,
         registry_v2,
