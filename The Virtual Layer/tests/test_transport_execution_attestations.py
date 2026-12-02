@@ -291,48 +291,42 @@ def test_replay_ledger_survives_restart_and_advances_both_sequences(tmp_path: Pa
 
 
 def _make_test_pki(cert_dir: Path):
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-    import datetime
-
-    now = datetime.datetime.now(datetime.UTC)
-    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "VL Attestation Test CA")])
-    ca_cert = (
-        x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
-        .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
-        .not_valid_before(now - datetime.timedelta(minutes=2))
-        .not_valid_after(now + datetime.timedelta(days=1))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-        .sign(ca_key, hashes.SHA256())
-    )
-    server_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    server_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
-    server_cert = (
-        x509.CertificateBuilder().subject_name(server_name).issuer_name(ca_name)
-        .public_key(server_key.public_key()).serial_number(x509.random_serial_number())
-        .not_valid_before(now - datetime.timedelta(minutes=2))
-        .not_valid_after(now + datetime.timedelta(days=1))
-        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-        .add_extension(
-            x509.SubjectAlternativeName([x509.DNSName("localhost")]),
-            critical=False,
-        )
-        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
-        .sign(ca_key, hashes.SHA256())
-    )
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        pytest.skip("TLS peer evidence test requires openssl")
     ca_path, cert_path, key_path = cert_dir / "ca.pem", cert_dir / "server.pem", cert_dir / "server.key"
-    ca_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
-    cert_path.write_bytes(server_cert.public_bytes(serialization.Encoding.PEM))
-    key_path.write_bytes(server_key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.TraditionalOpenSSL,
-        serialization.NoEncryption(),
-    ))
+    ca_key = cert_dir / "ca.key"
+    ca_config = cert_dir / "ca.cnf"
+    ca_config.write_text(
+        "[req]\\ndistinguished_name=dn\\nx509_extensions=v3_ca\\nprompt=no\\n"
+        "[dn]\\nCN=VL Attestation Test CA\\n"
+        "[v3_ca]\\nbasicConstraints=critical,CA:TRUE\\n"
+        "keyUsage=critical,digitalSignature,keyCertSign,cRLSign\\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(ca_key),
+         "-out", str(ca_path), "-days", "2", "-config", str(ca_config)],
+        check=True, capture_output=True, text=True, timeout=20,
+    )
+    csr = cert_dir / "server.csr"
+    ext = cert_dir / "server.ext"
+    ext.write_text(
+        "subjectAltName=DNS:localhost\\nextendedKeyUsage=serverAuth\\n"
+        "basicConstraints=critical,CA:FALSE\\nkeyUsage=critical,digitalSignature,keyEncipherment\\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [openssl, "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key_path),
+         "-out", str(csr), "-subj", "/CN=localhost"],
+        check=True, capture_output=True, text=True, timeout=20,
+    )
+    subprocess.run(
+        [openssl, "x509", "-req", "-in", str(csr), "-CA", str(ca_path), "-CAkey", str(ca_key),
+         "-CAcreateserial", "-out", str(cert_path), "-days", "2", "-extfile", str(ext)],
+        check=True, capture_output=True, text=True, timeout=20,
+    )
     return ca_path, cert_path, key_path
-
 
 def test_pinned_http_response_captures_actual_tls_peer_facts(tmp_path: Path):
     from vl.net_guard import pinned_http_request
