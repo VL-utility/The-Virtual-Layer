@@ -1,0 +1,64 @@
+name: Python Stage 10 Network Boundary Verification
+
+on:
+  push:
+    paths:
+      - "The Virtual Layer/python/vl/net_guard.py"
+      - "The Virtual Layer/python/vl/external_bus.py"
+      - "The Virtual Layer/python/vl/daemon.py"
+      - "The Virtual Layer/adapters/intelligence/lifting_and_distill.py"
+      - "The Virtual Layer/adapters/linux_net/**"
+      - "The Virtual Layer/tests/test_phase13_stage10_frontiers.py"
+      - "The Virtual Layer/tests/test_structural_execution_contract.py"
+      - ".github/workflows/python-stage10.yml"
+  pull_request:
+    paths:
+      - "The Virtual Layer/python/vl/net_guard.py"
+      - "The Virtual Layer/python/vl/external_bus.py"
+      - "The Virtual Layer/python/vl/daemon.py"
+      - "The Virtual Layer/adapters/intelligence/lifting_and_distill.py"
+      - "The Virtual Layer/adapters/linux_net/**"
+      - "The Virtual Layer/tests/test_phase13_stage10_frontiers.py"
+      - "The Virtual Layer/tests/test_structural_execution_contract.py"
+      - ".github/workflows/python-stage10.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  phase10:
+    name: Stage 10.1 network-boundary and execution-contract verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: "The Virtual Layer/pyproject.toml"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install test dependencies
+        working-directory: "The Virtual Layer"
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[numeric,dev]"
+
+      - name: Run SSRF, TLS/mTLS, routed federation, and Structural Execution regression suites
+        working-directory: "The Virtual Layer"
+        run: |
+          python -W error::RuntimeWarning -W error::SyntaxWarning -m pytest -q \
+            tests/test_phase13_stage10_frontiers.py \
+            tests/test_phase9_stage5_active_lifting.py \
+            tests/test_action_refinement.py \
+            tests/test_observer_refinement.py \
+            tests/test_structural_execution_contract.py
