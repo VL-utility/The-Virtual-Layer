@@ -9,6 +9,7 @@ import ssl
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -25,7 +26,7 @@ from vl.attestation import (
 from vl.canonical import Ed25519Keypair
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
-NOW_MS = 1_798_800_000_000
+NOW_MS = int(time.time() * 1000)
 NONCE = "a" * 64
 REQUEST_ID = "req-stage10-2-0001"
 CERT_PIN = "b" * 64
