@@ -91,6 +91,7 @@ def _fixture(sequence: int = 1):
                 "public_key_hex": peer.public_key_hex,
                 "tls_cert_sha256": CERT_PIN,
                 "allowed_hosts": ["worker.example.test"],
+                "allowed_ports": [443],
             }
         },
     }
