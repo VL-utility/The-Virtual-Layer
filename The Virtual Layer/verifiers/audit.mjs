@@ -2656,7 +2656,7 @@ export function auditStructuralExecutionReceipt(bundle) {
   }
   const sourceRef = obs.source_ref;
   const sourceKeys = [
-    "schema", "digest", "content_digest", "source_id", "revision",
+    "schema", "digest", "content_digest", "adapter", "source_id", "revision",
     "scope", "locator", "byte_start", "byte_end",
   ];
   if (!hasExactKeysJs(sourceRef, sourceKeys) || sourceRef.schema !== "vl.source-ref.v1") {
@@ -2664,7 +2664,7 @@ export function auditStructuralExecutionReceipt(bundle) {
   }
   const sourceRefDg = requireSha256HexJs(sourceRef.digest, "source_ref.digest");
   const sourceContentDg = requireSha256HexJs(sourceRef.content_digest, "source_ref.content_digest");
-  for (const key of ["source_id", "revision", "scope", "locator"]) {
+  for (const key of ["adapter", "source_id", "revision", "scope", "locator"]) {
     if (typeof sourceRef[key] !== "string" || !sourceRef[key].trim()) {
       throw new AuditError("source_ref." + key + " must be a non-empty string");
     }
