@@ -10,7 +10,6 @@ being sent is not proof that the remote application authorized the request.
 """
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import os
 from pathlib import Path
