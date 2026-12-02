@@ -267,13 +267,28 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         super().__init__(pin.hostname, pin.port, timeout=timeout, context=context)
         self._pin = pin
         self.connected_ip: str = pin.pinned_ip
+        self.tls_peer_cert_sha256: str | None = None
+        self.tls_version: str | None = None
+        self.tls_cipher: str | None = None
+        self.alpn_protocol: str | None = None
 
     def connect(self) -> None:
         raw_sock, self.connected_ip = _connect_pinned_ips(self._pin, self.timeout)
         try:
             self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._pin.hostname)
+            cert_der = self.sock.getpeercert(binary_form=True)
+            if not cert_der:
+                raise AuthorityRefusedError("HTTPS peer did not provide a certificate.")
+            self.tls_peer_cert_sha256 = hashlib.sha256(cert_der).hexdigest()
+            self.tls_version = self.sock.version()
+            cipher_info = self.sock.cipher()
+            self.tls_cipher = cipher_info[0] if cipher_info else None
+            self.alpn_protocol = self.sock.selected_alpn_protocol()
         except BaseException:
-            raw_sock.close()
+            if self.sock is not None:
+                self.sock.close()
+            else:
+                raw_sock.close()
             raise
 
 
@@ -388,22 +403,17 @@ def pinned_http_request(
         alpn_protocol: str | None = None
         tls_hostname_verified = False
         if pin.scheme == "https":
-            tls_sock = conn.sock
-            if tls_sock is None:
-                raise AuthorityRefusedError("HTTPS response has no live TLS socket for peer evidence.")
-            cert_der = tls_sock.getpeercert(binary_form=True)
-            if not cert_der:
-                raise AuthorityRefusedError("HTTPS peer did not provide a certificate.")
-            tls_peer_cert_sha256 = hashlib.sha256(cert_der).hexdigest()
-            tls_version = tls_sock.version()
-            cipher_info = tls_sock.cipher()
-            tls_cipher = cipher_info[0] if cipher_info else None
-            alpn_protocol = tls_sock.selected_alpn_protocol()
+            tls_peer_cert_sha256 = getattr(conn, "tls_peer_cert_sha256", None)
+            tls_version = getattr(conn, "tls_version", None)
+            tls_cipher = getattr(conn, "tls_cipher", None)
+            alpn_protocol = getattr(conn, "alpn_protocol", None)
             tls_hostname_verified = bool(
                 ctx is not None
                 and ctx.check_hostname
                 and ctx.verify_mode == ssl.CERT_REQUIRED
             )
+            if not tls_peer_cert_sha256 or not tls_version or not tls_cipher:
+                raise AuthorityRefusedError("HTTPS handshake completed without complete TLS peer evidence.")
         raw_items = tuple((str(k), str(v)) for k, v in resp.getheaders())
         hdr_map = {k.lower(): v for k, v in raw_items}
         if refuse_redirects and 300 <= status < 400:
