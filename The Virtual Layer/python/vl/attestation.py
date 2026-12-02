@@ -623,10 +623,10 @@ class AttestationReplayStore:
                 row = conn.execute(
                     "SELECT last_sequence FROM sequence_state WHERE identity = ?", (identity,)
                 ).fetchone()
-                expected_sequence = 1 if row is None else int(row[0]) + 1
-                if sequence != expected_sequence:
+                last_sequence = 0 if row is None else int(row[0])
+                if sequence <= last_sequence:
                     raise TransportAttestationError(
-                        f"Replay/order refusal for {identity}: expected sequence {expected_sequence}, got {sequence}."
+                        f"Replay/order refusal for {identity}: sequence {sequence} is not greater than {last_sequence}."
                     )
                 conn.execute(
                     "INSERT INTO sequence_state(identity,last_sequence) VALUES (?,?) "
