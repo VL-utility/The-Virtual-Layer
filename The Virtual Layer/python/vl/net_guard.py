@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import http.client
+import hashlib
 import ipaddress
 from pathlib import Path
 import socket
@@ -58,6 +59,14 @@ class PinnedHttpResponse:
     pinned_ip: str
     host: str
     scheme: str
+    port: int = 443
+    tls_peer_cert_sha256: str | None = None
+    tls_version: str | None = None
+    tls_cipher: str | None = None
+    alpn_protocol: str | None = None
+    tls_hostname_verified: bool = False
+    authorization_header_sent: bool = False
+    client_certificate_configured: bool | None = None
 
     def get_all_headers(self, name: str) -> list[str]:
         low = name.lower()
@@ -258,13 +267,28 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         super().__init__(pin.hostname, pin.port, timeout=timeout, context=context)
         self._pin = pin
         self.connected_ip: str = pin.pinned_ip
+        self.tls_peer_cert_sha256: str | None = None
+        self.tls_version: str | None = None
+        self.tls_cipher: str | None = None
+        self.alpn_protocol: str | None = None
 
     def connect(self) -> None:
         raw_sock, self.connected_ip = _connect_pinned_ips(self._pin, self.timeout)
         try:
             self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._pin.hostname)
+            cert_der = self.sock.getpeercert(binary_form=True)
+            if not cert_der:
+                raise AuthorityRefusedError("HTTPS peer did not provide a certificate.")
+            self.tls_peer_cert_sha256 = hashlib.sha256(cert_der).hexdigest()
+            self.tls_version = self.sock.version()
+            cipher_info = self.sock.cipher()
+            self.tls_cipher = cipher_info[0] if cipher_info else None
+            self.alpn_protocol = self.sock.selected_alpn_protocol()
         except BaseException:
-            raw_sock.close()
+            if self.sock is not None:
+                self.sock.close()
+            else:
+                raw_sock.close()
             raise
 
 
@@ -357,6 +381,7 @@ def pinned_http_request(
         req_hdrs["Content-Length"] = str(len(body))
 
     conn: http.client.HTTPConnection
+    ctx: ssl.SSLContext | None = None
     if pin.scheme == "https":
         ctx = build_client_ssl_context(
             ca_file=ca_file,
@@ -372,6 +397,23 @@ def pinned_http_request(
         conn.request(method_up, pin.target, body=body, headers=req_hdrs)
         resp = conn.getresponse()
         status = int(resp.status)
+        tls_peer_cert_sha256: str | None = None
+        tls_version: str | None = None
+        tls_cipher: str | None = None
+        alpn_protocol: str | None = None
+        tls_hostname_verified = False
+        if pin.scheme == "https":
+            tls_peer_cert_sha256 = getattr(conn, "tls_peer_cert_sha256", None)
+            tls_version = getattr(conn, "tls_version", None)
+            tls_cipher = getattr(conn, "tls_cipher", None)
+            alpn_protocol = getattr(conn, "alpn_protocol", None)
+            tls_hostname_verified = bool(
+                ctx is not None
+                and ctx.check_hostname
+                and ctx.verify_mode == ssl.CERT_REQUIRED
+            )
+            if not tls_peer_cert_sha256 or not tls_version or not tls_cipher:
+                raise AuthorityRefusedError("HTTPS handshake completed without complete TLS peer evidence.")
         raw_items = tuple((str(k), str(v)) for k, v in resp.getheaders())
         hdr_map = {k.lower(): v for k, v in raw_items}
         if refuse_redirects and 300 <= status < 400:
@@ -397,6 +439,17 @@ def pinned_http_request(
             pinned_ip=getattr(conn, "connected_ip", pin.pinned_ip),
             host=pin.hostname,
             scheme=pin.scheme,
+            port=pin.port,
+            tls_peer_cert_sha256=tls_peer_cert_sha256,
+            tls_version=tls_version,
+            tls_cipher=tls_cipher,
+            alpn_protocol=alpn_protocol,
+            tls_hostname_verified=tls_hostname_verified,
+            authorization_header_sent=any(k.lower() == "authorization" for k in req_hdrs),
+            client_certificate_configured=(
+                None if ssl_context is not None
+                else client_certfile is not None
+            ),
         )
     finally:
         conn.close()
