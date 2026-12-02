@@ -287,6 +287,8 @@ def _path_receipt_evidence(
         raise StructuralExecutionError("path-compute receipt failed verification.") from error
 
     hops = path_receipt["hops"]
+    if hops[-1]["op"] != "capsule_step":
+        raise StructuralExecutionError("terminal path hop must be the verified capsule_step operation.")
     expected_input_digest = domain_digest("vl.path-payload.v1", expected_input)
     if hops[0]["input_digest"] != expected_input_digest:
         raise StructuralExecutionError(
@@ -316,6 +318,25 @@ def _path_receipt_evidence(
         or navigation.get("to_capsule_digest") != result_capsule.capsule_digest
     ):
         raise StructuralExecutionError("navigation receipt does not bind the input and result capsules.")
+    delta_steps = navigation.get("delta_steps")
+    if type(delta_steps) is not int:
+        raise StructuralExecutionError("navigation delta_steps must be an integer.")
+    interpreter_aliases = {
+        "python-exact": "python",
+        "rust-vl-core": "rust",
+        "wasm-vl-wasm": "wasm",
+    }
+    interpreter_used = navigation.get("interpreter_used")
+    if interpreter_used not in interpreter_aliases:
+        raise StructuralExecutionError("navigation reports an unknown interpreter.")
+    try:
+        expected_result, _ = input_capsule.navigate(
+            delta_steps, interpreter="python"
+        )
+    except Exception as error:
+        raise StructuralExecutionError("input capsule cannot replay the declared navigation.") from error
+    if expected_result.capsule_digest != result_capsule.capsule_digest:
+        raise StructuralExecutionError("result capsule does not match deterministic capsule navigation.")
 
     return {
         "schema": PATH_RECEIPT_SCHEMA,
@@ -617,6 +638,8 @@ def verify_structural_execution_receipt(
         if not isinstance(path_ref.get("receipt"), Mapping):
             raise StructuralExecutionError("path receipt artifact is missing.")
         path_verification = verify_path_compute_receipt(path_ref["receipt"])
+        if path_ref["receipt"]["hops"][-1]["op"] != "capsule_step":
+            raise StructuralExecutionError("terminal path hop must be capsule_step.")
         path_input_payload = path_ref.get("input_payload")
         path_output = path_ref.get("output")
         if not isinstance(path_input_payload, Mapping) or not isinstance(path_output, Mapping):
@@ -653,6 +676,18 @@ def verify_structural_execution_receipt(
             or navigation.get("to_capsule_digest") != result_capsule.capsule_digest
         ):
             raise StructuralExecutionError("path output does not prove a capsule-parent transition.")
+        delta_steps = navigation.get("delta_steps")
+        interpreter_used = navigation.get("interpreter_used")
+        if type(delta_steps) is not int or interpreter_used not in {
+            "python-exact", "rust-vl-core", "wasm-vl-wasm"
+        }:
+            raise StructuralExecutionError("path navigation metadata is malformed.")
+        try:
+            expected_result, _ = capsule_artifact.navigate(delta_steps, interpreter="python")
+        except Exception as error:
+            raise StructuralExecutionError("embedded capsule cannot replay the declared navigation.") from error
+        if expected_result.capsule_digest != result_capsule.capsule_digest:
+            raise StructuralExecutionError("result capsule does not match deterministic capsule navigation.")
         if path_ref.get("result_capsule_digest") != result_capsule.capsule_digest:
             raise StructuralExecutionError("path result capsule reference mismatch.")
         if capsule_ref.get("source_anchor") not in [anchor.to_dict() for anchor in capsule_artifact.external_anchors]:
