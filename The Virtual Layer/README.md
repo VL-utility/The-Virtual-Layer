@@ -143,3 +143,9 @@ terminal receipts with no fabricated output. The observation graph and finite
 refinement certificate remain content-addressed evidence and can be replayed by
 supplying those artifacts to the verifier. See
 [STRUCTURAL_EXECUTION_CONTRACT.md](docs/STRUCTURAL_EXECUTION_CONTRACT.md).
+
+## Stage 10.1 — Pinned Network Trust Boundary
+
+The external-memory and daemon path is hardened by `vl.net_guard`: a single DNS resolution validates every returned IP, and HTTP/TLS sockets connect directly to the validated address set without a second DNS lookup. HTTPS retains hostname SNI and X.509 verification. Redirects, unsupported methods, response-limit violations, and header injection fail closed. `VLDaemonHTTPServer` supports authenticated TLS and optional mTLS; peer mounts and `ActivePathComputeFabric` can carry explicit CA/client-certificate/token configuration. The network trust model and its distinction from path-receipt integrity are documented in [STAGE10_NETWORK_TRUST_BOUNDARY.md](docs/STAGE10_NETWORK_TRUST_BOUNDARY.md).
+
+The Stage 10.1 conformance suite covers DNS rebinding, mixed public/private DNS answers, metadata IPs, TLS trust, bearer-token refusal, mutual TLS, bounded peer reads, and authenticated multi-hop compute. A real three-network-namespace routed test is capability-gated and is reported as skipped when unprivileged namespaces are unavailable. The Stage 10 workflow reruns the observer/refinement and Structural Execution regression suites over the hardened transport stack.
