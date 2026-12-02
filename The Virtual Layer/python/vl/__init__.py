@@ -4,26 +4,6 @@ and Receiver-Governed Computational Runtime."""
 from __future__ import annotations
 
 from vl.accel import BRIDGE, NativeCoreBridge
-from vl.observer_refinement import (
-    ObserverRefinementCertificate,
-    ObserverRefinementError,
-    PersistedObserverRefinementRef,
-    certify_observer_refinement,
-    observer_refinement_certificate_from_signatures,
-    restore_observer_refinement_certificate,
-)
-from vl.action_refinement import (
-    ActionPolicyProblem,
-    ActionRefinementError,
-    ActionRefinementResult,
-    ActionRefinementStatus,
-    CallableSensor,
-    PolicyConflict,
-    PolicySynthesis,
-    RefinementStep,
-    optimize_action_refinement,
-    synthesize_action_policy,
-)
 from vl.authority import (
     AuthorityRefusedError,
     CasQuantumRegister,
@@ -54,6 +34,19 @@ from vl.canonical import (
     encode_temporal_int,
     parse_strict_json,
     sha256_hex,
+)
+from vl.capsule import (
+    CAPSULE_SCHEMA,
+    VLKC_MAGIC,
+    CapsuleError,
+    ExternalSpaceAnchor,
+    KeyStateCapsule,
+    LocalMemoryBudget,
+    decode_vlkc_binary,
+    encode_vlkc_binary,
+    step_vlkc_binary_wasm,
+    verify_cross_interpreter_parity,
+    verify_key_state_capsule,
 )
 from vl.causal_kernel import (
     CausalKernelError,
@@ -86,6 +79,7 @@ from vl.continuous import (
 from vl.daemon import VLDaemonClient, VLDaemonHTTPServer, VLDaemonRuntime
 from vl.ir import VLRouteReceipt, VLRouter, VLRouterError, VLTask
 from vl.mcp_server import MCP_PROTOCOL_VERSION, MCP_RESOURCES, MCP_TOOLS, VLMcpServer
+from vl.pure_vl import PureVirtualLayerEngine, run_pure_vl_multi_substrate_showcase
 from vl.perception import (
     ActiveStreamObserver,
     ActiveStreamStep,
@@ -118,6 +112,15 @@ from vl.perception import (
     select_attention_targets,
 )
 from vl.store import DiskPageSpace, PersistentCasRegister, PersistentStructuralMemory
+from vl.stream_vision import (
+    LAW_FLAG_NAMES,
+    MODALITY_NAMES,
+    ROUTE_NAMES,
+    NativeStreamingVisionObserver,
+    StreamVisionBatchReport,
+    StreamVisionError,
+    benchmark_streaming_vision,
+)
 from vl.vi_protocol import (
     CenteredGramRelationalSketch,
     CognitiveSubstrate,
@@ -134,6 +137,21 @@ from vl.data_ground import (
     admit_byte_window,
     apply_lens,
     build_ipv4_datagram,
+)
+from vl.external_bus import (
+    PATH_RECEIPT_SCHEMA,
+    ActivePathComputeFabric,
+    ExternalBusError,
+    ExternalMemoryBus,
+    ExternalSpaceMount,
+    ExternalWindowReceipt,
+    FileRangeSpaceMount,
+    HttpRangeSpaceMount,
+    MemoryMapSpaceMount,
+    PeerDaemonSpaceMount,
+    ProceduralExternalSpaceMount,
+    execute_local_path_stage,
+    verify_path_compute_receipt,
 )
 from vl.fabric import (
     BoundedIntentProjection,
@@ -226,6 +244,28 @@ from vl.triad import (
 )
 
 __version__ = "0.1.0"
+
+from vl.observer_refinement import (
+    ObserverRefinementCertificate,
+    ObserverRefinementError,
+    PersistedObserverRefinementRef,
+    certify_observer_refinement,
+    observer_refinement_certificate_from_signatures,
+    restore_observer_refinement_certificate,
+)
+from vl.action_refinement import (
+    ActionPolicyProblem,
+    ActionRefinementError,
+    ActionRefinementResult,
+    ActionRefinementStatus,
+    ActionSensor,
+    CallableSensor,
+    PolicyConflict,
+    PolicySynthesis,
+    RefinementStep,
+    optimize_action_refinement,
+    synthesize_action_policy,
+)
 
 __all__ = [
     "AmbiguousBranchError",
@@ -384,22 +424,6 @@ __all__ = [
     "verify_signal8_exhaustive",
     "verify_signed_vi_claim",
     "verify_symplectic_receipt",
-    "ObserverRefinementCertificate",
-    "ObserverRefinementError",
-    "PersistedObserverRefinementRef",
-    "certify_observer_refinement",
-    "observer_refinement_certificate_from_signatures",
-    "restore_observer_refinement_certificate",
-    "ActionPolicyProblem",
-    "ActionRefinementError",
-    "ActionRefinementResult",
-    "ActionRefinementStatus",
-    "CallableSensor",
-    "PolicyConflict",
-    "PolicySynthesis",
-    "RefinementStep",
-    "optimize_action_refinement",
-    "synthesize_action_policy",
     "ActiveStreamObserver",
     "ActiveStreamStep",
     "AttentionPlan",
@@ -429,4 +453,54 @@ __all__ = [
     "observe_raw_artifact",
     "predict_contextual_residuals",
     "select_attention_targets",
+    "CAPSULE_SCHEMA",
+    "CapsuleError",
+    "ExternalSpaceAnchor",
+    "KeyStateCapsule",
+    "LocalMemoryBudget",
+    "VLKC_MAGIC",
+    "decode_vlkc_binary",
+    "encode_vlkc_binary",
+    "step_vlkc_binary_wasm",
+    "verify_cross_interpreter_parity",
+    "verify_key_state_capsule",
+    "LAW_FLAG_NAMES",
+    "MODALITY_NAMES",
+    "NativeStreamingVisionObserver",
+    "ROUTE_NAMES",
+    "StreamVisionBatchReport",
+    "StreamVisionError",
+    "benchmark_streaming_vision",
+    "PATH_RECEIPT_SCHEMA",
+    "ActivePathComputeFabric",
+    "ExternalBusError",
+    "ExternalMemoryBus",
+    "ExternalSpaceMount",
+    "ExternalWindowReceipt",
+    "FileRangeSpaceMount",
+    "HttpRangeSpaceMount",
+    "MemoryMapSpaceMount",
+    "PeerDaemonSpaceMount",
+    "ProceduralExternalSpaceMount",
+    "execute_local_path_stage",
+    "verify_path_compute_receipt",
+    "PureVirtualLayerEngine",
+    "run_pure_vl_multi_substrate_showcase",
+    "ActionPolicyProblem",
+    "ActionRefinementError",
+    "ActionRefinementResult",
+    "ActionRefinementStatus",
+    "ActionSensor",
+    "CallableSensor",
+    "PolicyConflict",
+    "PolicySynthesis",
+    "RefinementStep",
+    "optimize_action_refinement",
+    "synthesize_action_policy",
+    "ObserverRefinementCertificate",
+    "ObserverRefinementError",
+    "PersistedObserverRefinementRef",
+    "certify_observer_refinement",
+    "observer_refinement_certificate_from_signatures",
+    "restore_observer_refinement_certificate",
 ]

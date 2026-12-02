@@ -9,7 +9,9 @@ This file MUST NEVER import `vl` or load `vl_core`. It uses ONLY Python standard
   4. E-Graph algebraic rewrite proof chains (`vl.rewrite-proof.v1`).
   5. Cellular Sheaf $H^1$ global sections & $O(N_1)$ Fredholm dual 1-cocycle witnesses (`vl.sheaf-bundle.v1`).
   6. `SNC-001` / `COE-002` whole-line exact rational ReLU hinge capsules (`vl.snc-capsule.v1`).
-  7. `NCR-007` non-linear Boolean ANF Koopman pullback closure packets (`vl.koopman-bundle.v1`).
+  7. `NCR-007` non-linear Boolean ANF Koopman pullback closure packets (`vl.koopman-bundle.v1`) & `PFG-001` (`vl.pfg001-flow.v1`).
+  8. Wedge B `vl.vi-consensus.v1`, `vl.precision-enclosure.v1`, and `TCN-002` `vl.symplectic-ray.v1`.
+  9. Stage 5/6 `vl.lift-receipt.v1` and `vl.model-state-snapshot.v2` (11 total bundle schemas).
 """
 
 from __future__ import annotations
@@ -32,6 +34,36 @@ _INT_RE = re.compile(r"\A(?:0|-?[1-9][0-9]*)\Z")
 _UINT_DEC_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,999})\Z")
 _RAT_RE = re.compile(r"\A(?:0|-?[1-9][0-9]*)(?:/[1-9][0-9]*)?\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{16}\Z")
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_LIFT_TIERS: dict[int, str] = {
+    0: "TIER0_CAS_RESULT_PIN",
+    1: "TIER1_FIBER_QUOTIENT",
+    2: "TIER2_HANKEL_REALIZATION",
+    3: "TIER3_SUBSPACE_OPERATOR",
+    4: "TIER4_TEACHER_FALLBACK",
+}
+_STATE_KINDS: frozenset[str] = frozenset(
+    {"recurrent", "kv-cache", "attention-cache", "convolution", "hidden-intermediate", "custom"}
+)
+_STATE_DTYPE_BITS: dict[str, int] = {
+    "BOOL": 8,
+    "U8": 8,
+    "I8": 8,
+    "I16": 16,
+    "U16": 16,
+    "F16": 16,
+    "BF16": 16,
+    "F8_E4M3": 8,
+    "F8_E5M2": 8,
+    "F4": 4,
+    "I32": 32,
+    "U32": 32,
+    "F32": 32,
+    "I64": 64,
+    "U64": 64,
+    "F64": 64,
+}
+_STATE_PAGE_BYTES: int = 4096
 
 
 class AuditError(ValueError):
@@ -1341,6 +1373,743 @@ def audit_symplectic_ray_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
 
 
 # ============================================================================
+# 7C. Stage 5/6 Standalone Auditors (`vl.lift-receipt.v1`, `vl.model-state-snapshot.v2`)
+# ============================================================================
+
+
+def _require_sha256_hex(val: Any, label: str) -> str:
+    if type(val) is not str or _SHA256_HEX_RE.fullmatch(val) is None:
+        raise AuditError(f"{label} must be a 64-char lowercase hex digest.")
+    return val
+
+
+def audit_lift_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Independently verify a Five-Tier Model-to-VL lifting execution receipt (`vl.lift-receipt.v1`)."""
+    expected_keys = {
+        "input_digest",
+        "intention_id",
+        "lifted",
+        "model_id",
+        "output_digest",
+        "receipt_digest",
+        "refusal_reason",
+        "schema",
+        "teacher_called",
+        "tier_name",
+        "tier_used",
+    }
+    if not isinstance(bundle, Mapping) or set(bundle.keys()) != expected_keys:
+        raise AuditError("Lift receipt has missing or unexpected fields.")
+    if bundle["schema"] != "vl.lift-receipt.v1":
+        raise AuditError("Invalid lift receipt schema.")
+    model_id = bundle["model_id"]
+    intention_id = bundle["intention_id"]
+    if type(model_id) is not str or not model_id.strip():
+        raise AuditError("Lift receipt model_id must be a non-empty string.")
+    if type(intention_id) is not str or not intention_id.strip():
+        raise AuditError("Lift receipt intention_id must be a non-empty string.")
+    _require_sha256_hex(bundle["input_digest"], "input_digest")
+    _require_sha256_hex(bundle["output_digest"], "output_digest")
+    decl_dg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+
+    tier_used = bundle["tier_used"]
+    if type(tier_used) is not int or tier_used not in _LIFT_TIERS:
+        raise AuditError(f"Lift receipt tier_used must be an integer in 0..4, got {tier_used!r}.")
+    tier_name = bundle["tier_name"]
+    if type(tier_name) is not str or tier_name != _LIFT_TIERS[tier_used]:
+        raise AuditError(f"Lift receipt tier_name {tier_name!r} disagrees with tier_used {tier_used}.")
+    lifted = bundle["lifted"]
+    teacher_called = bundle["teacher_called"]
+    if type(lifted) is not bool or type(teacher_called) is not bool:
+        raise AuditError("Lift receipt lifted and teacher_called must be JSON booleans.")
+    refusal_reason = bundle["refusal_reason"]
+    if tier_used < 4:
+        if not lifted or teacher_called or refusal_reason is not None:
+            raise AuditError("Tiers 0..3 lift receipt must have lifted=true, teacher_called=false, refusal_reason=null.")
+    else:
+        if lifted or not teacher_called or type(refusal_reason) is not str or not refusal_reason.strip():
+            raise AuditError(
+                "Tier 4 fallback receipt must have lifted=false, teacher_called=true, and non-empty refusal_reason."
+            )
+
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_dg = domain_digest("vl.lift-receipt.v1", body)
+    if decl_dg != exp_dg:
+        raise AuditError("Lift receipt receipt_digest mismatch.")
+    return {"lifted": lifted, "receipt_digest": exp_dg, "status": "PASS", "tier_used": tier_used}
+
+
+def audit_model_state_snapshot_v2(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Independently verify a CAS-backed causal model-state snapshot (`vl.model-state-snapshot.v2`)."""
+    expected_keys = {
+        "input_prefix_digest",
+        "model_ground_digest",
+        "parent_snapshot_digest",
+        "position",
+        "realizer_id",
+        "runtime_cursor",
+        "schema",
+        "sequence_id",
+        "snapshot_digest",
+        "state_kind",
+        "tensors",
+    }
+    if not isinstance(bundle, Mapping) or set(bundle.keys()) != expected_keys:
+        raise AuditError("ModelStateSnapshotV2 has missing or unexpected fields.")
+    if bundle["schema"] != "vl.model-state-snapshot.v2":
+        raise AuditError("Invalid ModelStateSnapshotV2 schema.")
+    model_ground_dg = _require_sha256_hex(bundle["model_ground_digest"], "model_ground_digest")
+    input_prefix_dg = _require_sha256_hex(bundle["input_prefix_digest"], "input_prefix_digest")
+    decl_dg = _require_sha256_hex(bundle["snapshot_digest"], "snapshot_digest")
+
+    sequence_id = bundle["sequence_id"]
+    realizer_id = bundle["realizer_id"]
+    if type(sequence_id) is not str or not sequence_id.strip():
+        raise AuditError("ModelStateSnapshotV2 sequence_id must be a non-empty string.")
+    if type(realizer_id) is not str or not realizer_id.strip():
+        raise AuditError("ModelStateSnapshotV2 realizer_id must be a non-empty string.")
+    state_kind = bundle["state_kind"]
+    if type(state_kind) is not str or state_kind not in _STATE_KINDS:
+        raise AuditError(f"Unsupported ModelStateSnapshotV2 state_kind {state_kind!r}.")
+
+    pos = bundle["position"]
+    if type(pos) is not int or pos < 0:
+        raise AuditError("ModelStateSnapshotV2 position must be a non-negative integer.")
+    parent_dg = bundle["parent_snapshot_digest"]
+    if pos == 0:
+        if parent_dg is not None:
+            raise AuditError("Genesis ModelStateSnapshotV2 (position=0) must have parent_snapshot_digest=null.")
+    else:
+        _require_sha256_hex(parent_dg, "parent_snapshot_digest")
+
+    runtime_cursor = bundle["runtime_cursor"]
+    if type(runtime_cursor) is not dict:
+        raise AuditError("ModelStateSnapshotV2 runtime_cursor must be a JSON object.")
+
+    tensors_raw = bundle["tensors"]
+    if type(tensors_raw) is not list:
+        raise AuditError("ModelStateSnapshotV2 tensors must be a JSON array.")
+    tensor_keys = {"byte_length", "content_sha256", "dtype", "name", "page_digests", "shape"}
+    seen_names: set[str] = set()
+    norm_tensors: list[dict[str, Any]] = []
+    for t in tensors_raw:
+        if type(t) is not dict or set(t.keys()) != tensor_keys:
+            raise AuditError("Malformed tensor entry in ModelStateSnapshotV2.")
+        t_name = t["name"]
+        if type(t_name) is not str or not t_name.strip():
+            raise AuditError("State tensor name must be a non-empty string.")
+        if t_name in seen_names:
+            raise AuditError(f"Duplicate state tensor name {t_name!r} in ModelStateSnapshotV2.")
+        seen_names.add(t_name)
+
+        t_dtype = t["dtype"]
+        if type(t_dtype) is not str or t_dtype not in _STATE_DTYPE_BITS:
+            raise AuditError(f"Unsupported state tensor dtype {t_dtype!r}.")
+        t_shape = t["shape"]
+        if type(t_shape) is not list or any(type(d) is not int or d < 0 for d in t_shape):
+            raise AuditError(f"State tensor {t_name!r} shape must be a list of non-negative integers.")
+        t_blen = t["byte_length"]
+        if type(t_blen) is not int or t_blen < 0:
+            raise AuditError(f"State tensor {t_name!r} byte_length must be a non-negative integer.")
+        total_bits = math.prod(t_shape) * _STATE_DTYPE_BITS[t_dtype]
+        if total_bits % 8 != 0 or (total_bits // 8) != t_blen:
+            raise AuditError(
+                f"State tensor {t_name!r} byte_length {t_blen} mismatches dtype {t_dtype} shape {t_shape}."
+            )
+        _require_sha256_hex(t["content_sha256"], f"tensors[{t_name}].content_sha256")
+        t_pages = t["page_digests"]
+        exp_pages = 1 if t_blen == 0 else ((t_blen + _STATE_PAGE_BYTES - 1) // _STATE_PAGE_BYTES)
+        if type(t_pages) is not list or len(t_pages) != exp_pages:
+            raise AuditError(
+                f"State tensor {t_name!r} page_digests length must equal {exp_pages}."
+            )
+        for p_dg in t_pages:
+            _require_sha256_hex(p_dg, f"tensors[{t_name}].page_digests[]")
+        norm_tensors.append(t)
+
+    sorted_tensors = sorted(norm_tensors, key=lambda item: item["name"])
+    payload_dg = domain_digest("vl.model-state-payload.v2", {"tensors": sorted_tensors})
+    exp_dg = domain_digest(
+        "vl.model-state-snapshot.v2",
+        {
+            "input_prefix_digest": input_prefix_dg,
+            "model_ground_digest": model_ground_dg,
+            "parent_snapshot_digest": parent_dg,
+            "payload_digest": payload_dg,
+            "position": pos,
+            "realizer_id": realizer_id,
+            "runtime_cursor": runtime_cursor,
+            "sequence_id": sequence_id,
+            "state_kind": state_kind,
+        },
+    )
+    if decl_dg != exp_dg:
+        raise AuditError("ModelStateSnapshotV2 snapshot_digest mismatch.")
+    return {
+        "position": pos,
+        "snapshot_digest": exp_dg,
+        "state_kind": state_kind,
+        "status": "PASS",
+        "tensor_count": len(norm_tensors),
+    }
+
+
+def audit_procedural_model_genome(bundle: Any) -> dict[str, Any]:
+    """Independently verify a `vl.procedural-model-genome.v1` certificate in exact Q arithmetic."""
+    req_keys = (
+        "architecture",
+        "compression_ratio_den",
+        "compression_ratio_num",
+        "dense_bytes_total",
+        "genome_digest",
+        "max_rel_frob_error_den",
+        "max_rel_frob_error_num",
+        "model_id",
+        "procedural_bytes_total",
+        "schema",
+        "seed_digest",
+        "synthesis_mode",
+        "tensors",
+    )
+    if not isinstance(bundle, dict) or set(bundle.keys()) != set(req_keys):
+        raise AuditError("Malformed vl.procedural-model-genome.v1 key set.")
+    if bundle["schema"] != "vl.procedural-model-genome.v1":
+        raise AuditError(f"Expected schema 'vl.procedural-model-genome.v1', got {bundle['schema']!r}.")
+    model_id = bundle["model_id"]
+    if not isinstance(model_id, str) or not model_id.strip():
+        raise AuditError("model_id must be a non-empty string.")
+    mode = bundle["synthesis_mode"]
+    if mode not in ("compiled_from_teacher", "procedural_seed"):
+        raise AuditError(f"Unsupported synthesis_mode {mode!r}.")
+    seed_dg = bundle["seed_digest"]
+    if mode == "procedural_seed":
+        _require_sha256_hex(seed_dg, "seed_digest")
+    elif seed_dg is not None:
+        raise AuditError("compiled_from_teacher genome must have seed_digest=null.")
+    arch = bundle["architecture"]
+    if not isinstance(arch, dict):
+        raise AuditError("architecture must be a JSON object.")
+
+    def _req_int(v: Any, field: str, lo: int = 0) -> int:
+        if isinstance(v, bool) or not isinstance(v, int) or v < lo:
+            raise AuditError(f"Field {field!r} must be an integer >= {lo}.")
+        return v
+
+    decl_dense = _req_int(bundle["dense_bytes_total"], "dense_bytes_total", 1)
+    decl_proc = _req_int(bundle["procedural_bytes_total"], "procedural_bytes_total", 1)
+    comp_num = _req_int(bundle["compression_ratio_num"], "compression_ratio_num", 1)
+    comp_den = _req_int(bundle["compression_ratio_den"], "compression_ratio_den", 1)
+    if comp_num != decl_dense or comp_den != decl_proc:
+        raise AuditError("compression_ratio_(num/den) must equal (dense_bytes_total, procedural_bytes_total).")
+    decl_max_num = _req_int(bundle["max_rel_frob_error_num"], "max_rel_frob_error_num", 0)
+    decl_max_den = _req_int(bundle["max_rel_frob_error_den"], "max_rel_frob_error_den", 1)
+    decl_dg = _require_sha256_hex(bundle["genome_digest"], "genome_digest")
+
+    tensors = bundle["tensors"]
+    if not isinstance(tensors, list) or not tensors:
+        raise AuditError("tensors must be a non-empty list.")
+    t_keys = {
+        "dense_bytes",
+        "factor_digest",
+        "frob_err_den",
+        "frob_err_num",
+        "has_diag",
+        "kind",
+        "name",
+        "orbit_len",
+        "procedural_bytes",
+        "rank",
+        "rel_frob_err_den",
+        "rel_frob_err_num",
+        "shape",
+        "sparse_nnz",
+    }
+    prev_name: str | None = None
+    sum_dense = 0
+    sum_proc = 0
+    max_rel_q = Fraction(0)
+
+    for idx, t in enumerate(tensors):
+        if not isinstance(t, dict) or set(t.keys()) != t_keys:
+            raise AuditError(f"Malformed tensor record at index {idx}.")
+        t_name = t["name"]
+        if not isinstance(t_name, str) or not t_name.strip():
+            raise AuditError(f"Invalid tensor name at index {idx}.")
+        if prev_name is not None and not (prev_name < t_name):
+            raise AuditError("tensors must be strictly sorted by unique name.")
+        prev_name = t_name
+        kind = t["kind"]
+        if kind not in ("structural_2d", "dense_vector"):
+            raise AuditError(f"Unsupported tensor kind {kind!r} for {t_name!r}.")
+        shape = t["shape"]
+        if not isinstance(shape, list) or not shape:
+            raise AuditError(f"shape must be non-empty list for {t_name!r}.")
+        prod = 1
+        for d in shape:
+            prod *= _req_int(d, f"tensors[{t_name}].shape[]", 1)
+        has_diag = t["has_diag"]
+        if not isinstance(has_diag, bool):
+            raise AuditError(f"has_diag must be boolean for {t_name!r}.")
+        orbit_len = _req_int(t["orbit_len"], f"tensors[{t_name}].orbit_len", 0)
+        rank = _req_int(t["rank"], f"tensors[{t_name}].rank", 0)
+        sparse_nnz = _req_int(t["sparse_nnz"], f"tensors[{t_name}].sparse_nnz", 0)
+        t_dense = _req_int(t["dense_bytes"], f"tensors[{t_name}].dense_bytes", 1)
+        t_proc = _req_int(t["procedural_bytes"], f"tensors[{t_name}].procedural_bytes", 0)
+        f_num = _req_int(t["frob_err_num"], f"tensors[{t_name}].frob_err_num", 0)
+        f_den = _req_int(t["frob_err_den"], f"tensors[{t_name}].frob_err_den", 1)
+        r_num = _req_int(t["rel_frob_err_num"], f"tensors[{t_name}].rel_frob_err_num", 0)
+        r_den = _req_int(t["rel_frob_err_den"], f"tensors[{t_name}].rel_frob_err_den", 1)
+        _require_sha256_hex(t["factor_digest"], f"tensors[{t_name}].factor_digest")
+
+        if t_dense != 4 * prod:
+            raise AuditError(f"dense_bytes mismatch for {t_name!r}: {t_dense} != {4 * prod}.")
+        if kind == "structural_2d":
+            if len(shape) != 2:
+                raise AuditError(f"structural_2d tensor {t_name!r} must have 2D shape.")
+            rows, cols = shape[0], shape[1]
+            if rank > min(rows, cols) or sparse_nnz > rows * cols:
+                raise AuditError(f"Invalid rank/sparse_nnz bounds for {t_name!r}.")
+            exp_proc = (4 * min(rows, cols) if has_diag else 0) + 4 * orbit_len + 4 * rank * (rows + cols) + 12 * sparse_nnz
+            if t_proc != exp_proc:
+                raise AuditError(f"procedural_bytes mismatch for {t_name!r}: {t_proc} != {exp_proc}.")
+        else:
+            if has_diag or orbit_len != 0 or rank != 0 or sparse_nnz != 0 or f_num != 0 or r_num != 0:
+                raise AuditError(f"dense_vector tensor {t_name!r} must have zero structural/error params.")
+            if t_proc != t_dense:
+                raise AuditError(f"dense_vector procedural_bytes must equal dense_bytes for {t_name!r}.")
+        if mode == "procedural_seed" and (f_num != 0 or r_num != 0):
+            raise AuditError(f"procedural_seed genome tensor {t_name!r} must have exact 0 error.")
+        if (f_num == 0) != (r_num == 0):
+            raise AuditError(
+                f"Inconsistent Frobenius error for {t_name!r}: frob_err_num==0 iff rel_frob_err_num==0."
+            )
+        _ = f_den  # validated positive int
+        q_rel = Fraction(r_num, r_den)
+        if q_rel > max_rel_q:
+            max_rel_q = q_rel
+        sum_dense += t_dense
+        sum_proc += t_proc
+
+    if sum_dense != decl_dense or sum_proc != decl_proc:
+        raise AuditError("Total dense/procedural byte sums do not match tensor records.")
+    if Fraction(decl_max_num, decl_max_den) != max_rel_q:
+        raise AuditError("max_rel_frob_error exact rational does not equal max across tensors.")
+
+    body = {k: v for k, v in bundle.items() if k != "genome_digest"}
+    exp_dg = domain_digest("vl.procedural-model-genome.v1", body)
+    if decl_dg != exp_dg:
+        raise AuditError("ProceduralModelGenome genome_digest mismatch.")
+    return {
+        "compression_ratio": round(float(decl_dense) / float(decl_proc), 4),
+        "genome_digest": exp_dg,
+        "model_id": model_id,
+        "status": "PASS",
+        "synthesis_mode": mode,
+        "tensor_count": len(tensors),
+    }
+
+
+_CAPSULE_ANCHOR_SCOPES: frozenset[str] = frozenset(
+    {"COMPLETE", "PARTIAL_CAPTURE", "OBSERVED_RANGE", "VERIFIED_RANGE", "SYNTHETIC"}
+)
+_CAPSULE_STREAM_MODALITIES: frozenset[str] = frozenset(
+    {"bytes", "text", "json", "html", "table", "http", "rv32_code"}
+)
+_CAPSULE_STREAM_ROUTES: frozenset[str] = frozenset({"WARMUP", "ROUTINE", "INSPECT", "NOVEL"})
+_CAPSULE_JUMPABLE: frozenset[str] = frozenset(
+    {"lcg_mod", "cubic_shear_u32", "affine_z32", "gf2_affine", "rv32_block_z32", "rv32_block_gf2"}
+)
+_CAPSULE_ALL: frozenset[str] = _CAPSULE_JUMPABLE | frozenset(
+    {"stream_observer", "external_window", "procedural_operator"}
+)
+_CAPSULE_UINT_RE = re.compile(r"\A(?:0|[1-9][0-9]{0,20})\Z")
+
+
+def _has_exact_keys(obj: Any, expected: set[str]) -> bool:
+    return isinstance(obj, Mapping) and set(obj.keys()) == expected
+
+
+def audit_key_state_capsule(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Independently audit a `vl.key-state-capsule.v1` universal key-state capsule."""
+    expected_keys = {
+        "capsule_digest",
+        "capsule_id",
+        "epistemic_status",
+        "external_anchors",
+        "intention_scope",
+        "law",
+        "local_memory_budget",
+        "observable_time",
+        "parent_capsule_digest",
+        "schema",
+        "state",
+        "substrate",
+    }
+    if not _has_exact_keys(bundle, expected_keys):
+        raise AuditError("KeyStateCapsule missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.key-state-capsule.v1":
+        raise AuditError("Invalid KeyStateCapsule schema.")
+    cid = bundle["capsule_id"]
+    if type(cid) is not str or not cid.strip():
+        raise AuditError("KeyStateCapsule capsule_id must be a non-empty string.")
+    intent = bundle["intention_scope"]
+    if type(intent) is not str or not intent.strip():
+        raise AuditError("KeyStateCapsule intention_scope must be a non-empty string.")
+    decl_dg = _require_sha256_hex(bundle["capsule_digest"], "capsule_digest")
+    parent_dg = bundle["parent_capsule_digest"]
+    if parent_dg is not None:
+        _require_sha256_hex(parent_dg, "parent_capsule_digest")
+
+    substrate = bundle["substrate"]
+    ep = bundle["epistemic_status"]
+    if substrate not in _CAPSULE_ALL:
+        raise AuditError(f"Unsupported KeyStateCapsule substrate {substrate!r}.")
+    if substrate in _CAPSULE_JUMPABLE:
+        if ep != "certified_ground":
+            raise AuditError(f"Jumpable capsule substrate {substrate!r} requires certified_ground.")
+    elif ep not in ("certified_ground", "observed"):
+        raise AuditError(f"Refused epistemic_status {ep!r} on KeyStateCapsule.")
+
+    def _req_i(val: Any, label: str, lo: int | None = None, hi: int | None = None) -> int:
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise AuditError(f"{label} must be an integer (not bool).")
+        if abs(val) > MAX_SAFE_INTEGER:
+            raise AuditError(f"{label} exceeds safe integer range.")
+        if lo is not None and val < lo:
+            raise AuditError(f"{label} must be >= {lo}.")
+        if hi is not None and val > hi:
+            raise AuditError(f"{label} must be <= {hi}.")
+        return val
+
+    def _req_u64_dec(val: Any, label: str) -> int:
+        if type(val) is not str or _CAPSULE_UINT_RE.fullmatch(val) is None:
+            raise AuditError(f"{label} must be a canonical non-negative decimal string.")
+        iv = int(val, 10)
+        if not (0 <= iv <= (1 << 64) - 1):
+            raise AuditError(f"{label} out of uint64 bounds.")
+        return iv
+
+    ot = bundle["observable_time"]
+    if not _has_exact_keys(ot, {"clock_id", "origin", "stride", "tick"}):
+        raise AuditError("Malformed observable_time coordinate frame.")
+    if type(ot["clock_id"]) is not str or not ot["clock_id"].strip():
+        raise AuditError("observable_time.clock_id must be a non-empty string.")
+    origin = _req_i(ot["origin"], "observable_time.origin")
+    stride = _req_i(ot["stride"], "observable_time.stride", 1)
+    tick = _req_i(ot["tick"], "observable_time.tick")
+    if (tick - origin) % stride != 0:
+        raise AuditError("observable_time tick violates (origin, stride) coordinate frame.")
+
+    lmb = bundle["local_memory_budget"]
+    if not _has_exact_keys(lmb, {"max_local_bytes", "resident_bytes"}):
+        raise AuditError("Malformed local_memory_budget.")
+    max_b = _req_i(lmb["max_local_bytes"], "local_memory_budget.max_local_bytes", 1)
+    res_b = _req_i(lmb["resident_bytes"], "local_memory_budget.resident_bytes", 0, max_b)
+
+    anchors = bundle["external_anchors"]
+    if not isinstance(anchors, list):
+        raise AuditError("external_anchors must be a list.")
+    for idx, anc in enumerate(anchors):
+        if not _has_exact_keys(anc, {"length", "offset", "scope", "sha256", "space_id"}):
+            raise AuditError(f"Malformed external_anchors[{idx}].")
+        if type(anc["space_id"]) is not str or not anc["space_id"].strip():
+            raise AuditError(f"Invalid space_id on external_anchors[{idx}].")
+        _req_i(anc["offset"], f"external_anchors[{idx}].offset", 0)
+        _req_i(anc["length"], f"external_anchors[{idx}].length", 0)
+        _require_sha256_hex(anc["sha256"], f"external_anchors[{idx}].sha256")
+        if anc["scope"] not in _CAPSULE_ANCHOR_SCOPES:
+            raise AuditError(f"Invalid scope on external_anchors[{idx}].")
+
+    st = bundle["state"]
+    law = bundle["law"]
+    if not isinstance(st, Mapping) or not isinstance(law, Mapping):
+        raise AuditError("KeyStateCapsule state and law must be objects.")
+
+    if substrate == "lcg_mod":
+        if not _has_exact_keys(st, {"x_dec"}) or not _has_exact_keys(law, {"a_dec", "c_dec", "modulus_dec"}):
+            raise AuditError("Malformed lcg_mod capsule state/law.")
+        _req_u64_dec(law["a_dec"], "law.a_dec")
+        _req_u64_dec(law["c_dec"], "law.c_dec")
+        mod = _req_u64_dec(law["modulus_dec"], "law.modulus_dec")
+        x = _req_u64_dec(st["x_dec"], "state.x_dec")
+        if mod < 2 or x >= mod:
+            raise AuditError("lcg_mod requires modulus >= 2 and 0 <= x < modulus.")
+    elif substrate == "cubic_shear_u32":
+        if not _has_exact_keys(st, {"x"}) or not _has_exact_keys(law, {"k"}):
+            raise AuditError("Malformed cubic_shear_u32 capsule state/law.")
+        _req_i(st["x"], "state.x", 0, 0xFFFF_FFFF)
+        k = _req_i(law["k"], "law.k", 0, 0xFFFF_FFFF)
+        if (k & 0xFFFF) != 0:
+            raise AuditError("cubic_shear_u32 requires 65536 | k.")
+    elif substrate in ("affine_z32", "rv32_block_z32"):
+        req_s = {"values"} if substrate == "affine_z32" else {"cnt_reg", "loop_pc", "reg_ids", "trips_remaining", "values"}
+        if not _has_exact_keys(st, req_s) or not _has_exact_keys(law, {"dim", "matrix"}):
+            raise AuditError(f"Malformed {substrate} capsule state/law.")
+        dim = _req_i(law["dim"], "law.dim", 1, 5)
+        vals = st["values"]
+        mat = law["matrix"]
+        if not isinstance(vals, list) or len(vals) != dim:
+            raise AuditError("affine_z32 values length mismatch.")
+        for v in vals:
+            _req_i(v, "state.values[]", 0, 0xFFFF_FFFF)
+        if not isinstance(mat, list) or len(mat) != dim:
+            raise AuditError("affine_z32 matrix rows mismatch.")
+        for row in mat:
+            if not isinstance(row, list) or len(row) != dim:
+                raise AuditError("affine_z32 matrix cols mismatch.")
+            for mv in row:
+                _req_i(mv, "law.matrix[][]", 0, 0xFFFF_FFFF)
+        if substrate == "rv32_block_z32":
+            if dim < 2:
+                raise AuditError("rv32_block_z32 requires dim >= 2.")
+            _req_i(st["cnt_reg"], "state.cnt_reg", 1, 31)
+            _req_i(st["loop_pc"], "state.loop_pc", 0, 0xFFFF_FFFF)
+            _req_i(st["trips_remaining"], "state.trips_remaining", 0)
+            rids = st["reg_ids"]
+            if not isinstance(rids, list) or len(rids) != dim - 1:
+                raise AuditError("rv32_block_z32 reg_ids length mismatch.")
+            seen_rids: set[int] = set()
+            for r in rids:
+                ir = _req_i(r, "state.reg_ids[]", 1, 31)
+                if ir in seen_rids:
+                    raise AuditError("rv32_block_z32 duplicate reg_id.")
+                seen_rids.add(ir)
+            if vals[-1] != 1:
+                raise AuditError("rv32_block_z32 homogeneous coordinate must be 1.")
+    elif substrate in ("gf2_affine", "rv32_block_gf2"):
+        req_s = {"words_dec"} if substrate == "gf2_affine" else {"cnt_reg", "loop_pc", "reg_ids", "trips_remaining", "words_dec"}
+        if not _has_exact_keys(st, req_s) or not _has_exact_keys(law, {"a_cols_hex", "b_words_dec", "n_words"}):
+            raise AuditError(f"Malformed {substrate} capsule state/law.")
+        nw = _req_i(law["n_words"], "law.n_words", 1, 8)
+        words = st["words_dec"]
+        bw = law["b_words_dec"]
+        if not isinstance(words, list) or len(words) != nw or not isinstance(bw, list) or len(bw) != nw:
+            raise AuditError("gf2_affine words length mismatch.")
+        for w in words:
+            _req_u64_dec(w, "state.words_dec[]")
+        for w in bw:
+            _req_u64_dec(w, "law.b_words_dec[]")
+        ah = law["a_cols_hex"]
+        exp_hex = 2 * 8 * 64 * nw * nw
+        if type(ah) is not str or len(ah) != exp_hex or ah != ah.lower():
+            raise AuditError("gf2_affine a_cols_hex invalid length/case.")
+        try:
+            bytes.fromhex(ah)
+        except ValueError as exc:
+            raise AuditError("gf2_affine a_cols_hex invalid hex.") from exc
+        if substrate == "rv32_block_gf2":
+            _req_i(st["cnt_reg"], "state.cnt_reg", 1, 31)
+            _req_i(st["loop_pc"], "state.loop_pc", 0, 0xFFFF_FFFF)
+            _req_i(st["trips_remaining"], "state.trips_remaining", 0)
+            rids = st["reg_ids"]
+            if not isinstance(rids, list) or not (1 <= len(rids) <= 4):
+                raise AuditError("rv32_block_gf2 reg_ids invalid.")
+            if len(rids) * 32 > 64 * nw:
+                raise AuditError("rv32_block_gf2 reg_ids exceed 64 * n_words bits.")
+            seen_rids_gf2: set[int] = set()
+            for r in rids:
+                ir = _req_i(r, "state.reg_ids[]", 1, 31)
+                if ir in seen_rids_gf2:
+                    raise AuditError("rv32_block_gf2 duplicate reg_id.")
+                seen_rids_gf2.add(ir)
+    elif substrate == "stream_observer":
+        req_s = {"byte_offset", "last_modality", "last_route", "sequence", "state_digest", "window_digest"}
+        req_l = {"dimension", "inspect_count", "law_hits", "novel_count", "routine_count", "stream_id", "window_size"}
+        if not _has_exact_keys(st, req_s) or not _has_exact_keys(law, req_l):
+            raise AuditError("Malformed stream_observer capsule state/law.")
+        _req_i(st["byte_offset"], "state.byte_offset", 0)
+        seq = _req_i(st["sequence"], "state.sequence", 0)
+        if type(st["last_modality"]) is not str or st["last_modality"] not in _CAPSULE_STREAM_MODALITIES:
+            raise AuditError("Invalid stream_observer last_modality.")
+        if type(st["last_route"]) is not str or st["last_route"] not in _CAPSULE_STREAM_ROUTES:
+            raise AuditError("Invalid stream_observer last_route.")
+        _require_sha256_hex(st["state_digest"], "state.state_digest")
+        _require_sha256_hex(st["window_digest"], "state.window_digest")
+        if type(law["stream_id"]) is not str or not law["stream_id"].strip():
+            raise AuditError("Invalid stream_observer stream_id.")
+        _req_i(law["dimension"], "law.dimension", 1, 1024)
+        _req_i(law["window_size"], "law.window_size", 1)
+        ins_c = _req_i(law["inspect_count"], "law.inspect_count", 0)
+        law_h = _req_i(law["law_hits"], "law.law_hits", 0)
+        nov_c = _req_i(law["novel_count"], "law.novel_count", 0)
+        rou_c = _req_i(law["routine_count"], "law.routine_count", 0)
+        if rou_c + ins_c + nov_c > seq or law_h > seq:
+            raise AuditError("stream_observer counters exceed sequence.")
+    elif substrate == "external_window":
+        if not _has_exact_keys(st, {"length", "offset", "space_id", "window_sha256"}) or not _has_exact_keys(
+            law, {"locator", "total_external_bytes"}
+        ):
+            raise AuditError("Malformed external_window capsule state/law.")
+        if type(st["space_id"]) is not str or not st["space_id"].strip():
+            raise AuditError("Invalid external_window space_id.")
+        if type(law["locator"]) is not str or not law["locator"].strip():
+            raise AuditError("Invalid external_window locator.")
+        off = _req_i(st["offset"], "state.offset", 0)
+        ln = _req_i(st["length"], "state.length", 0)
+        tot = _req_i(law["total_external_bytes"], "law.total_external_bytes", 0)
+        _require_sha256_hex(st["window_sha256"], "state.window_sha256")
+        if off + ln > tot:
+            raise AuditError("external_window exceeds total_external_bytes.")
+    elif substrate == "procedural_operator":
+        req_l = {
+            "compression_ratio_den",
+            "compression_ratio_num",
+            "genome_digest",
+            "model_id",
+            "synthesis_mode",
+            "tensor_count",
+        }
+        if not _has_exact_keys(st, {"position", "state_digest"}) or not _has_exact_keys(law, req_l):
+            raise AuditError("Malformed procedural_operator capsule state/law.")
+        _req_i(st["position"], "state.position", 0)
+        if type(law["model_id"]) is not str or not law["model_id"].strip():
+            raise AuditError("Invalid procedural_operator model_id.")
+        if type(law["synthesis_mode"]) is not str or not law["synthesis_mode"].strip():
+            raise AuditError("Invalid procedural_operator synthesis_mode.")
+        _require_sha256_hex(st["state_digest"], "state.state_digest")
+        _require_sha256_hex(law["genome_digest"], "law.genome_digest")
+        _req_i(law["compression_ratio_num"], "law.compression_ratio_num", 1)
+        _req_i(law["compression_ratio_den"], "law.compression_ratio_den", 1)
+        _req_i(law["tensor_count"], "law.tensor_count", 1)
+
+    body = {k: v for k, v in bundle.items() if k != "capsule_digest"}
+    exp_dg = domain_digest("vl.key-state-capsule.v1", body)
+    if decl_dg != exp_dg:
+        raise AuditError("KeyStateCapsule capsule_digest mismatch.")
+    return {
+        "capsule_digest": exp_dg,
+        "capsule_id": cid,
+        "resident_bytes": res_b,
+        "status": "PASS",
+        "substrate": substrate,
+        "tick": tick,
+    }
+
+
+_PATH_HOP_ROLES: frozenset[str] = frozenset({"l2_carrier", "l3_transform", "relay_compute"})
+
+
+def audit_path_compute_receipt(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """Independently audit a `vl.path-compute-receipt.v1` multi-hop active path-compute chain."""
+    expected_keys = {
+        "external_bytes_total",
+        "final_hop_digest",
+        "final_output_digest",
+        "hops",
+        "local_bytes_received",
+        "pipeline_id",
+        "receipt_digest",
+        "schema",
+    }
+    if not _has_exact_keys(bundle, expected_keys):
+        raise AuditError("PathComputeReceipt missing or unexpected top-level keys.")
+    if bundle["schema"] != "vl.path-compute-receipt.v1":
+        raise AuditError("Invalid PathComputeReceipt schema.")
+    pid = bundle["pipeline_id"]
+    if type(pid) is not str or not pid.strip():
+        raise AuditError("PathComputeReceipt pipeline_id must be non-empty string.")
+    decl_rdg = _require_sha256_hex(bundle["receipt_digest"], "receipt_digest")
+    decl_fhdg = _require_sha256_hex(bundle["final_hop_digest"], "final_hop_digest")
+    decl_fodg = _require_sha256_hex(bundle["final_output_digest"], "final_output_digest")
+
+    def _req_i(val: Any, label: str, lo: int | None = None, hi: int | None = None) -> int:
+        if isinstance(val, bool) or not isinstance(val, int) or abs(val) > MAX_SAFE_INTEGER:
+            raise AuditError(f"{label} must be a safe integer (not bool).")
+        if lo is not None and val < lo:
+            raise AuditError(f"{label} must be >= {lo}.")
+        if hi is not None and val > hi:
+            raise AuditError(f"{label} must be <= {hi}.")
+        return val
+
+    decl_ext = _req_i(bundle["external_bytes_total"], "external_bytes_total", 0)
+    decl_rx = _req_i(bundle["local_bytes_received"], "local_bytes_received", 0)
+
+    hops = bundle["hops"]
+    if not isinstance(hops, list) or not hops:
+        raise AuditError("PathComputeReceipt hops must be a non-empty list.")
+
+    hop_keys = {
+        "delta_ttl",
+        "emitted_bytes",
+        "external_bytes_scanned",
+        "hop_digest",
+        "hop_id",
+        "hop_index",
+        "input_digest",
+        "op",
+        "output_digest",
+        "prev_hop_digest",
+        "role",
+    }
+    prev_hop_dg = GENESIS_DIGEST
+    prev_out_dg: str | None = None
+    sum_ext = 0
+
+    for idx, hop in enumerate(hops):
+        if not _has_exact_keys(hop, hop_keys):
+            raise AuditError(f"PathComputeReceipt hop {idx} missing or unexpected keys.")
+        hidx = _req_i(hop["hop_index"], f"hops[{idx}].hop_index", 0)
+        if hidx != idx:
+            raise AuditError(f"PathComputeReceipt hop {idx} non-sequential hop_index={hidx}.")
+        if type(hop["hop_id"]) is not str or not hop["hop_id"].strip():
+            raise AuditError(f"PathComputeReceipt hop {idx} hop_id invalid.")
+        if type(hop["op"]) is not str or not hop["op"].strip():
+            raise AuditError(f"PathComputeReceipt hop {idx} op invalid.")
+        role = hop["role"]
+        if role not in _PATH_HOP_ROLES:
+            raise AuditError(f"PathComputeReceipt hop {idx} invalid role {role!r}.")
+        d_ttl = hop["delta_ttl"]
+        if d_ttl is not None:
+            d_ttl = _req_i(d_ttl, f"hops[{idx}].delta_ttl", -255, 255)
+        if role == "l2_carrier" and d_ttl != 0:
+            raise AuditError(f"Hop {idx} role='l2_carrier' requires delta_ttl == 0.")
+        if role == "l3_transform" and (d_ttl is None or d_ttl >= 0):
+            raise AuditError(f"Hop {idx} role='l3_transform' requires delta_ttl < 0.")
+        if role == "relay_compute" and d_ttl is not None and d_ttl > 0:
+            raise AuditError(f"Hop {idx} role='relay_compute' forbids positive delta_ttl.")
+
+        ext_b = _req_i(hop["external_bytes_scanned"], f"hops[{idx}].external_bytes_scanned", 0)
+        emit_b = _req_i(hop["emitted_bytes"], f"hops[{idx}].emitted_bytes", 0)
+        in_dg = _require_sha256_hex(hop["input_digest"], f"hops[{idx}].input_digest")
+        out_dg = _require_sha256_hex(hop["output_digest"], f"hops[{idx}].output_digest")
+        p_dg = _require_sha256_hex(hop["prev_hop_digest"], f"hops[{idx}].prev_hop_digest")
+        h_dg = _require_sha256_hex(hop["hop_digest"], f"hops[{idx}].hop_digest")
+        if p_dg != prev_hop_dg:
+            raise AuditError(f"Hop {idx} prev_hop_digest breaks continuity chain.")
+        if prev_out_dg is not None and in_dg != prev_out_dg:
+            raise AuditError(f"Hop {idx} input_digest disagrees with previous hop output_digest.")
+        hop_body = {k: v for k, v in hop.items() if k != "hop_digest"}
+        exp_hdg = domain_digest("vl.path-hop.v1", hop_body)
+        if h_dg != exp_hdg:
+            raise AuditError(f"Hop {idx} hop_digest mismatch.")
+
+        sum_ext += ext_b
+        prev_hop_dg = exp_hdg
+        prev_out_dg = out_dg
+        _ = emit_b
+
+    if sum_ext != decl_ext:
+        raise AuditError("external_bytes_total does not match sum of hop scans.")
+    if int(hops[-1]["emitted_bytes"]) != decl_rx:
+        raise AuditError("local_bytes_received does not match final hop emitted_bytes.")
+    if decl_fhdg != prev_hop_dg or decl_fodg != prev_out_dg:
+        raise AuditError("final_hop_digest or final_output_digest mismatch.")
+
+    body = {k: v for k, v in bundle.items() if k != "receipt_digest"}
+    exp_rdg = domain_digest("vl.path-compute-receipt.v1", body)
+    if decl_rdg != exp_rdg:
+        raise AuditError("PathComputeReceipt receipt_digest mismatch.")
+    return {
+        "external_bytes_total": sum_ext,
+        "hops_verified": len(hops),
+        "local_bytes_received": decl_rx,
+        "pipeline_id": pid,
+        "receipt_digest": exp_rdg,
+        "status": "PASS",
+    }
+
+
+# ============================================================================
 # 8. Built-in Conformance Self-Test & CLI Entrypoint
 # ============================================================================
 
@@ -1389,7 +2158,260 @@ def run_selftest(vectors_path: Path | None = None) -> dict[str, Any]:
     if verify_ed25519(pk1, b"x", sig1):
         raise AuditError("RFC 8032 tampered message accepted.")
     checks += 2
-    return {"checks": checks, "status": "PASS", "verifier": "audit.py"}
+
+    # Stage 5/6 selftest: `vl.lift-receipt.v1` positive + negative forgery controls
+    stage56_checks = 0
+    lift_body: dict[str, Any] = {
+        "input_digest": "a" * 64,
+        "intention_id": "selftest-intent",
+        "lifted": True,
+        "model_id": "selftest-model",
+        "output_digest": "b" * 64,
+        "refusal_reason": None,
+        "schema": "vl.lift-receipt.v1",
+        "teacher_called": False,
+        "tier_name": "TIER3_SUBSPACE_OPERATOR",
+        "tier_used": 3,
+    }
+    lift_ok = {**lift_body, "receipt_digest": domain_digest("vl.lift-receipt.v1", lift_body)}
+    assert audit_lift_receipt(lift_ok)["status"] == "PASS"
+    stage56_checks += 1
+    for bad_lift in (
+        {**lift_ok, "receipt_digest": "0" * 64},
+        {**lift_ok, "tier_used": True},
+        {**lift_ok, "tier_name": "TIER0_CAS_RESULT_PIN"},
+        {**lift_ok, "tier_used": 4, "tier_name": "TIER4_TEACHER_FALLBACK", "lifted": False, "teacher_called": True, "refusal_reason": None},
+    ):
+        try:
+            audit_lift_receipt(bad_lift)
+        except AuditError:
+            stage56_checks += 1
+        else:
+            raise AuditError("Forged vl.lift-receipt.v1 unexpectedly accepted!")
+
+    # Stage 5/6 selftest: `vl.model-state-snapshot.v2` positive + negative forgery controls
+    t0 = {
+        "byte_length": 16,
+        "content_sha256": "c" * 64,
+        "dtype": "F32",
+        "name": "layer.0.gdn_state",
+        "page_digests": ["d" * 64],
+        "shape": [2, 2],
+    }
+    p_dg = domain_digest("vl.model-state-payload.v2", {"tensors": [t0]})
+    snap_dg = domain_digest(
+        "vl.model-state-snapshot.v2",
+        {
+            "input_prefix_digest": "e" * 64,
+            "model_ground_digest": "f" * 64,
+            "parent_snapshot_digest": None,
+            "payload_digest": p_dg,
+            "position": 0,
+            "realizer_id": "vl.selftest.v2",
+            "runtime_cursor": {"step": 0},
+            "sequence_id": "seq-selftest",
+            "state_kind": "recurrent",
+        },
+    )
+    snap_ok: dict[str, Any] = {
+        "input_prefix_digest": "e" * 64,
+        "model_ground_digest": "f" * 64,
+        "parent_snapshot_digest": None,
+        "position": 0,
+        "realizer_id": "vl.selftest.v2",
+        "runtime_cursor": {"step": 0},
+        "schema": "vl.model-state-snapshot.v2",
+        "sequence_id": "seq-selftest",
+        "snapshot_digest": snap_dg,
+        "state_kind": "recurrent",
+        "tensors": [t0],
+    }
+    assert audit_model_state_snapshot_v2(snap_ok)["status"] == "PASS"
+    stage56_checks += 1
+    for bad_snap in (
+        {**snap_ok, "snapshot_digest": "0" * 64},
+        {**snap_ok, "parent_snapshot_digest": "1" * 64},
+        {**snap_ok, "position": 1},
+        {**snap_ok, "position": False},
+        {**snap_ok, "tensors": [t0, t0]},
+        {**snap_ok, "tensors": [{**t0, "byte_length": 12}]},
+    ):
+        try:
+            audit_model_state_snapshot_v2(bad_snap)
+        except AuditError:
+            stage56_checks += 1
+        else:
+            raise AuditError("Forged vl.model-state-snapshot.v2 unexpectedly accepted!")
+
+    # Stage 7 selftest: `vl.procedural-model-genome.v1` positive + negative forgery controls
+    stage7_checks = 0
+    pt0 = {
+        "dense_bytes": 1024,
+        "factor_digest": "a" * 64,
+        "frob_err_den": 1000,
+        "frob_err_num": 1,
+        "has_diag": True,
+        "kind": "structural_2d",
+        "name": "model.layers.0.q_proj",
+        "orbit_len": 4,
+        "procedural_bytes": 64 + 16 + 256 + 24,
+        "rank": 2,
+        "rel_frob_err_den": 1000,
+        "rel_frob_err_num": 2,
+        "shape": [16, 16],
+        "sparse_nnz": 2,
+    }
+    gen_body = {
+        "architecture": {"hidden_size": 16, "num_hidden_layers": 1},
+        "compression_ratio_den": 360,
+        "compression_ratio_num": 1024,
+        "dense_bytes_total": 1024,
+        "max_rel_frob_error_den": 500,
+        "max_rel_frob_error_num": 1,
+        "model_id": "selftest-proc",
+        "procedural_bytes_total": 360,
+        "schema": "vl.procedural-model-genome.v1",
+        "seed_digest": None,
+        "synthesis_mode": "compiled_from_teacher",
+        "tensors": [pt0],
+    }
+    gen_ok = {**gen_body, "genome_digest": domain_digest("vl.procedural-model-genome.v1", gen_body)}
+    assert audit_procedural_model_genome(gen_ok)["status"] == "PASS"
+    stage7_checks += 1
+    for bad_gen in (
+        {**gen_ok, "genome_digest": "0" * 64},
+        {**gen_ok, "procedural_bytes_total": 359, "compression_ratio_den": 359},
+        {**gen_ok, "max_rel_frob_error_num": 0},
+        {**gen_ok, "tensors": [{**pt0, "procedural_bytes": 356}]},
+        {**gen_ok, "synthesis_mode": "procedural_seed", "seed_digest": "b" * 64},
+    ):
+        try:
+            audit_procedural_model_genome(bad_gen)
+        except AuditError:
+            stage7_checks += 1
+        else:
+            raise AuditError("Forged vl.procedural-model-genome.v1 unexpectedly accepted!")
+
+    # Stage 9 selftest: `vl.key-state-capsule.v1` positive + negative forgery controls
+    stage9_checks = 0
+    cap_body: dict[str, Any] = {
+        "capsule_id": "selftest-lcg",
+        "epistemic_status": "certified_ground",
+        "external_anchors": [
+            {
+                "length": 64,
+                "offset": 0,
+                "scope": "OBSERVED_RANGE",
+                "sha256": "a" * 64,
+                "space_id": "ext:selftest",
+            }
+        ],
+        "intention_scope": "orbit:exact",
+        "law": {"a_dec": "1103515245", "c_dec": "12345", "modulus_dec": "2147483648"},
+        "local_memory_budget": {"max_local_bytes": 4096, "resident_bytes": 96},
+        "observable_time": {"clock_id": "obs.selftest", "origin": 100, "stride": 2, "tick": 140},
+        "parent_capsule_digest": None,
+        "schema": "vl.key-state-capsule.v1",
+        "state": {"x_dec": "42"},
+        "substrate": "lcg_mod",
+    }
+    cap_ok = {**cap_body, "capsule_digest": domain_digest("vl.key-state-capsule.v1", cap_body)}
+    assert audit_key_state_capsule(cap_ok)["status"] == "PASS"
+    stage9_checks += 1
+    bad_so_body: dict[str, Any] = {
+        "capsule_id": "selftest-bad-so",
+        "epistemic_status": "observed",
+        "external_anchors": [],
+        "intention_scope": "stream:selftest",
+        "law": {
+            "dimension": 64,
+            "inspect_count": "HACKED",
+            "law_hits": 0,
+            "novel_count": 0,
+            "routine_count": 0,
+            "stream_id": "s",
+            "window_size": 512,
+        },
+        "local_memory_budget": {"max_local_bytes": 4096, "resident_bytes": 128},
+        "observable_time": {"clock_id": "obs.s", "origin": 0, "stride": 1, "tick": 0},
+        "parent_capsule_digest": None,
+        "schema": "vl.key-state-capsule.v1",
+        "state": {
+            "byte_offset": 0,
+            "last_modality": "bytes",
+            "last_route": "WARMUP",
+            "sequence": 0,
+            "state_digest": "a" * 64,
+            "window_digest": "b" * 64,
+        },
+        "substrate": "stream_observer",
+    }
+    bad_so = {**bad_so_body, "capsule_digest": domain_digest("vl.key-state-capsule.v1", bad_so_body)}
+    for bad_cap in (
+        {**cap_ok, "capsule_digest": "0" * 64},
+        {**cap_ok, "epistemic_status": "fitted"},
+        {**cap_ok, "observable_time": {"clock_id": "obs.selftest", "origin": 100, "stride": 2, "tick": 141}},
+        {**cap_ok, "local_memory_budget": {"max_local_bytes": 64, "resident_bytes": 96}},
+        {**cap_ok, "state": {"x_dec": "2147483648"}},
+        bad_so,
+    ):
+        try:
+            audit_key_state_capsule(bad_cap)
+        except AuditError:
+            stage9_checks += 1
+        else:
+            raise AuditError("Forged vl.key-state-capsule.v1 unexpectedly accepted!")
+
+    # Stage 9 M9.3 selftest: `vl.path-compute-receipt.v1` positive + negative tamper/spoof controls
+    h0_body: dict[str, Any] = {
+        "delta_ttl": -1,
+        "emitted_bytes": 128,
+        "external_bytes_scanned": 65536,
+        "hop_id": "hop-l3-router",
+        "hop_index": 0,
+        "input_digest": "a" * 64,
+        "op": "kernel_l3_ttl_hop",
+        "output_digest": "b" * 64,
+        "prev_hop_digest": GENESIS_DIGEST,
+        "role": "l3_transform",
+    }
+    h0 = {**h0_body, "hop_digest": domain_digest("vl.path-hop.v1", h0_body)}
+    pr_body: dict[str, Any] = {
+        "external_bytes_total": 65536,
+        "final_hop_digest": h0["hop_digest"],
+        "final_output_digest": "b" * 64,
+        "hops": [h0],
+        "local_bytes_received": 128,
+        "pipeline_id": "selftest-path",
+        "schema": "vl.path-compute-receipt.v1",
+    }
+    pr_ok = {**pr_body, "receipt_digest": domain_digest("vl.path-compute-receipt.v1", pr_body)}
+    assert audit_path_compute_receipt(pr_ok)["status"] == "PASS"
+    stage9_checks += 1
+    spoof_h0_body = {**h0_body, "delta_ttl": 0}  # L3 transform claiming delta_ttl=0 MUST fail!
+    spoof_h0 = {**spoof_h0_body, "hop_digest": domain_digest("vl.path-hop.v1", spoof_h0_body)}
+    spoof_pr_body = {**pr_body, "final_hop_digest": spoof_h0["hop_digest"], "hops": [spoof_h0]}
+    spoof_pr = {**spoof_pr_body, "receipt_digest": domain_digest("vl.path-compute-receipt.v1", spoof_pr_body)}
+    for bad_pr in (
+        {**pr_ok, "receipt_digest": "0" * 64},
+        {**pr_ok, "external_bytes_total": 999999},
+        spoof_pr,
+    ):
+        try:
+            audit_path_compute_receipt(bad_pr)
+        except AuditError:
+            stage9_checks += 1
+        else:
+            raise AuditError("Forged vl.path-compute-receipt.v1 unexpectedly accepted!")
+
+    return {
+        "checks": checks,
+        "stage56_checks": stage56_checks,
+        "stage7_checks": stage7_checks,
+        "stage9_checks": stage9_checks,
+        "status": "PASS",
+        "verifier": "audit.py",
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1420,6 +2442,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = audit_precision_enclosure_bundle(bundle)
         elif schema == "vl.symplectic-ray.v1":
             res = audit_symplectic_ray_bundle(bundle)
+        elif schema == "vl.lift-receipt.v1":
+            res = audit_lift_receipt(bundle)
+        elif schema == "vl.model-state-snapshot.v2":
+            res = audit_model_state_snapshot_v2(bundle)
+        elif schema == "vl.procedural-model-genome.v1":
+            res = audit_procedural_model_genome(bundle)
+        elif schema == "vl.key-state-capsule.v1":
+            res = audit_key_state_capsule(bundle)
+        elif schema == "vl.path-compute-receipt.v1":
+            res = audit_path_compute_receipt(bundle)
         else:
             raise AuditError(f"Unknown bundle schema {schema!r}.")
         print(json.dumps(res, sort_keys=True))

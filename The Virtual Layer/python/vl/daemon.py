@@ -13,11 +13,12 @@ Owns one durable local workspace (`--data-dir`) uniting Wedge A and Wedge B:
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
+import os
 from pathlib import Path
 import re
 import socket
@@ -32,8 +33,19 @@ import urllib.request
 from typing import Any
 
 from vl.accel import BRIDGE
-from vl.authority import AuthorityRefusedError, EffectLedger, ReceiverHypervisor
-from vl.canonical import CanonicalError, parse_strict_json
+from vl.authority import AuthorityRefusedError, EffectLedger, ReceiverHypervisor, advisory_file_lock
+from vl.canonical import CanonicalError, domain_digest, parse_strict_json
+from vl.capsule import CapsuleError
+from vl.external_bus import (
+    ActivePathComputeFabric,
+    DEFAULT_ALLOWED_HOSTS,
+    ExternalBusError,
+    ExternalMemoryBus,
+    HttpRangeSpaceMount,
+    MemoryMapSpaceMount,
+    ProceduralExternalSpaceMount,
+    execute_local_path_stage,
+)
 from vl.ground import NavigationCostVector
 from vl.ir import VLRouter, VLRouterError
 from vl.perception import inspect_raw_artifact
@@ -79,10 +91,20 @@ def _ensure_workspace_root() -> None:
 class VLDaemonRuntime:
     """Persistent single-node Virtual Layer runtime uniting Wedge A storage/routing and Wedge B VI protocol."""
 
-    def __init__(self, data_dir: Path | str, *, cost_ceiling: NavigationCostVector | None = None) -> None:
+    def __init__(
+        self,
+        data_dir: Path | str,
+        *,
+        cost_ceiling: NavigationCostVector | None = None,
+        max_external_local_bytes: int = 262_144,
+        allowed_external_hosts: Sequence[str] = DEFAULT_ALLOWED_HOSTS,
+    ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.started_at = time.time()
+        self.allowed_external_hosts: tuple[str, ...] = tuple(
+            h.strip().lower() for h in allowed_external_hosts if isinstance(h, str) and h.strip()
+        )
 
         self.page_space = DiskPageSpace(self.data_dir / "pagespace")
         self.memory = PersistentStructuralMemory(self.data_dir / "memory", page_space=self.page_space)
@@ -102,11 +124,17 @@ class VLDaemonRuntime:
                 )
             )
         )
+        self.external_bus = ExternalMemoryBus(max_local_bytes=max_external_local_bytes)
+        self.path_fabric = ActivePathComputeFabric(
+            self.external_bus, allowed_peer_hosts=self.allowed_external_hosts
+        )
         self.router = VLRouter(
             page_space=self.page_space,
             structural_memory=self.memory,
             hypervisor=self.hypervisor,
             effect_ledger=self.effect_ledger,
+            external_bus=self.external_bus,
+            path_fabric=self.path_fabric,
         )
         self.vi = CognitiveSubstrate(
             self.data_dir / "vi",
@@ -115,6 +143,11 @@ class VLDaemonRuntime:
             cas_register=self.cas_register,
             hypervisor=self.hypervisor,
         )
+        self._nav_lock = threading.RLock()
+        self._nav_manifest_path = self.data_dir / "raw_navigator_head.json"
+        self._nav_lock_path = self.data_dir / ".raw_navigator_head.lock"
+        self._raw_navigator: Any | None = None
+        self._raw_navigator_digest: str | None = None
 
     def status(self) -> dict[str, Any]:
         _ensure_workspace_root()
@@ -131,6 +164,7 @@ class VLDaemonRuntime:
             "cas_register": self.cas_register.snapshot(),
             "cuda": cuda_info,
             "data_dir": str(self.data_dir),
+            "external_bus": self.external_bus.stats(),
             "native_vl_core_loaded": BRIDGE.is_native_loaded,
             "page_space": self.page_space.stats(),
             "platform": sys.platform,
@@ -305,6 +339,221 @@ class VLDaemonRuntime:
         finally:
             mem.close()
 
+    def synthesize_procedural(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Synthesize a zero-download `ProceduralModelGenome`, verify with `audit.py`, and optionally execute it."""
+        _ensure_workspace_root()
+        from adapters.intelligence.inference import StreamingTransformerEngine
+        from adapters.intelligence.weight_store import synthesize_procedural_model_genome
+
+        def _req_int(key: str, default: int, lo: int, hi: int) -> int:
+            val = payload.get(key, default)
+            if isinstance(val, bool) or not isinstance(val, int) or not (lo <= val <= hi):
+                raise VLRouterError(f"synthesize_procedural {key!r} must be an integer in [{lo}, {hi}].")
+            return val
+
+        model_id = str(payload.get("model_id", "vl-procedural/hybrid")).strip()
+        if not model_id:
+            raise VLRouterError("synthesize_procedural requires non-empty 'model_id'.")
+        n_layers = _req_int("n_layers", 3, 1, 16)
+        hidden_size = _req_int("hidden_size", 32, 4, 512)
+        n_heads = _req_int("n_heads", 4, 1, 32)
+        n_kv_heads = _req_int("n_kv_heads", min(2, n_heads), 1, n_heads)
+        intermediate_size = _req_int("intermediate_size", hidden_size * 2, 4, 2048)
+        vocab_size = _req_int("vocab_size", 64, 8, 4096)
+        rank = _req_int("rank", 4, 1, 64)
+        orbit_len = _req_int("orbit_len", 4, 0, 32)
+        sparse_nnz = _req_int("sparse_nnz", 8, 0, 256)
+        use_mhc = bool(payload.get("use_mhc", False))
+        layer_types = payload.get("layer_types")
+        if layer_types is not None:
+            if (
+                isinstance(layer_types, (str, bytes))
+                or not isinstance(layer_types, list)
+                or any(not isinstance(lt, str) for lt in layer_types)
+            ):
+                raise VLRouterError("synthesize_procedural 'layer_types' must be a list of strings.")
+
+        genome = synthesize_procedural_model_genome(
+            model_id,
+            seed=str(payload.get("seed", "vl-procedural-2026")),
+            n_layers=n_layers,
+            hidden_size=hidden_size,
+            n_heads=n_heads,
+            n_kv_heads=n_kv_heads,
+            intermediate_size=intermediate_size,
+            vocab_size=vocab_size,
+            layer_types=layer_types,
+            use_mhc=use_mhc,
+            rank=rank,
+            orbit_len=orbit_len,
+            sparse_nnz=sparse_nnz,
+        )
+        cert = genome.to_certificate()
+        audit_res = self.audit_bundle(cert)
+
+        gen_out: dict[str, Any] | None = None
+        prompt = payload.get("prompt")
+        if prompt is not None:
+            max_new = _req_int("max_new_tokens", 4, 1, 16)
+            prov = genome.to_provider()
+            with StreamingTransformerEngine(prov, use_cuda=False) as eng:
+                gen_out = eng.generate_dense(str(prompt), max_new_tokens=max_new, adaptive_precision=False)
+                gen_out["structural_eval_calls"] = prov.structural_eval_calls
+
+        return {
+            "audit": audit_res,
+            "certificate": cert,
+            "compression_ratio": round(genome.compression_ratio, 4),
+            "generation": gen_out,
+            "genome_digest": genome.genome_digest,
+            "model_id": genome.model_id,
+            "status": "PASS",
+        }
+
+    def navigate_raw(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Run receiver-governed `AutopoieticRawNavigator` step or multi-step raw workflow via `EffectLedger` WAL."""
+        _ensure_workspace_root()
+        from adapters.intelligence.lifting_and_distill import (
+            AutopoieticRawNavigator,
+            MultiModelTraceHarvester,
+            RawFormatVLNavigator,
+        )
+
+        intention_tag = str(payload.get("intention_tag", "")).strip()
+        if not intention_tag:
+            raise VLRouterError("navigate_raw requires non-empty 'intention_tag'.")
+        raw_hosts = payload.get("approved_hosts", ["127.0.0.1", "localhost"])
+        if (
+            isinstance(raw_hosts, (str, bytes))
+            or not isinstance(raw_hosts, list)
+            or any(not isinstance(h, str) or not h.strip() for h in raw_hosts)
+        ):
+            raise VLRouterError("navigate_raw 'approved_hosts' must be a list of non-empty hostnames.")
+        approved_hosts = frozenset(h.strip().lower() for h in raw_hosts)
+
+        min_conf_raw = payload.get("min_confidence", 0.55)
+        if (
+            isinstance(min_conf_raw, bool)
+            or not isinstance(min_conf_raw, (int, float))
+            or not math.isfinite(float(min_conf_raw))
+            or not (0.0 <= float(min_conf_raw) <= 1.0)
+        ):
+            raise VLRouterError("navigate_raw 'min_confidence' must be a finite number in [0.0, 1.0].")
+        min_conf = float(min_conf_raw)
+
+        with self._nav_lock, advisory_file_lock(self._nav_lock_path):
+            if self._raw_navigator is None:
+                if self._nav_manifest_path.is_file():
+                    raw_m = self._nav_manifest_path.read_bytes()
+                    manifest = parse_strict_json(raw_m)
+                    self._raw_navigator = RawFormatVLNavigator.load_from_page_space(self.page_space, manifest)
+                    self._raw_navigator_digest = str(manifest["state_digest"])
+                else:
+                    self._raw_navigator = RawFormatVLNavigator(
+                        obs_dim=32, intent_dim=12, hidden_dim=48, pointer_dim=24, seed=73
+                    )
+            nav = self._raw_navigator
+
+            def _persist_nav() -> str:
+                manifest = nav.save_to_page_space(self.page_space)
+                raw_out = (json.dumps(manifest, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+                tmp_p = self._nav_manifest_path.with_suffix(".json.tmp")
+                with tmp_p.open("wb") as fh:
+                    fh.write(raw_out)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_p, self._nav_manifest_path)
+                self._raw_navigator_digest = str(manifest["state_digest"])
+                return self._raw_navigator_digest
+
+            # Optional supervised trace batch to train/adapt the persistent daemon navigator
+            train_traces = payload.get("train_traces")
+            train_summary: dict[str, Any] | None = None
+            steps_before = int(nav.training_steps)
+            if train_traces is not None:
+                if not isinstance(train_traces, list) or not train_traces:
+                    raise VLRouterError("navigate_raw 'train_traces' must be a non-empty list.")
+                harvester = MultiModelTraceHarvester()
+                for idx, item in enumerate(train_traces):
+                    if not isinstance(item, Mapping):
+                        raise VLRouterError(f"train_traces[{idx}] must be an object.")
+                    if "data_b64" in item and item["data_b64"] is not None:
+                        t_raw: bytes | str = base64.b64decode(str(item["data_b64"]).encode("ascii"), validate=True)
+                    elif "text" in item and item["text"] is not None:
+                        t_raw = str(item["text"])
+                    else:
+                        raise VLRouterError(f"train_traces[{idx}] requires 'text' or 'data_b64'.")
+                    t_act = str(item.get("action", ""))
+                    t_uid = item.get("target_unit_id")
+                    t_intent = str(item.get("intention_tag", intention_tag))
+                    harvester.harvest_round(
+                        trace_id=f"daemon-tr-{idx}",
+                        raw_payload=t_raw,
+                        intention_tag=t_intent,
+                        teacher_responses={"daemon_verified": {"action": t_act, "target_unit_id": t_uid}},
+                        source=str(item.get("source", "daemon-train")),
+                        modality=str(item.get("modality", "auto")),
+                    )
+                epochs_raw = payload.get("epochs", 40)
+                if isinstance(epochs_raw, bool) or not isinstance(epochs_raw, int) or not (1 <= epochs_raw <= 200):
+                    raise VLRouterError("navigate_raw 'epochs' must be an integer in [1, 200].")
+                train_summary = nav.train_on_harvested_traces(harvester, epochs=epochs_raw, lr=0.02, lambda_cka=0.0)
+                _persist_nav()
+
+            auto = AutopoieticRawNavigator(
+                nav,
+                hypervisor=self.hypervisor,
+                effect_ledger=self.effect_ledger,
+                approved_hosts=approved_hosts,
+                min_confidence=min_conf,
+                page_space=self.page_space,
+            )
+
+            if payload.get("url"):
+                max_steps_raw = payload.get("max_steps", 4)
+                if isinstance(max_steps_raw, bool) or not isinstance(max_steps_raw, int) or not (1 <= max_steps_raw <= 12):
+                    raise VLRouterError("navigate_raw 'max_steps' must be an integer in [1, 12].")
+                wf = auto.navigate_workflow(
+                    str(payload["url"]),
+                    intention_tag=intention_tag,
+                    max_steps=max_steps_raw,
+                    online_adapt=bool(payload.get("online_adapt", False)),
+                )
+                if int(nav.training_steps) != steps_before:
+                    _persist_nav()
+                return {
+                    **wf,
+                    "navigator_state_digest": self._raw_navigator_digest,
+                    "status": "PASS",
+                    "train_summary": train_summary,
+                }
+
+            if "data_b64" in payload and payload["data_b64"] is not None:
+                raw_in: bytes | str = base64.b64decode(str(payload["data_b64"]).encode("ascii"), validate=True)
+            elif "text" in payload and payload["text"] is not None:
+                raw_in = str(payload["text"])
+            else:
+                raise VLRouterError("navigate_raw requires 'url', 'text', or 'data_b64'.")
+
+            step_res = auto.step_raw(
+                raw_in,
+                intention_tag=intention_tag,
+                base_url=str(payload["base_url"]) if payload.get("base_url") else None,
+                source=str(payload.get("source", "daemon-raw")),
+                modality=str(payload.get("modality", "auto")),
+                execute_network=bool(payload.get("execute_network", False)),
+                online_adapt=bool(payload.get("online_adapt", False)),
+            )
+            step_res.pop("next_payload_bytes", None)
+            if int(nav.training_steps) != steps_before:
+                _persist_nav()
+            return {
+                **step_res,
+                "navigator_state_digest": self._raw_navigator_digest,
+                "status": "PASS",
+                "train_summary": train_summary,
+            }
+
     def audit_bundle(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
         """Invoke the zero-import standalone auditor `verifiers/audit.py` on any supported bundle."""
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tf:
@@ -323,6 +572,102 @@ class VLDaemonRuntime:
             return json.loads(proc.stdout)
         finally:
             tmp_path.unlink(missing_ok=True)
+
+    # --- Stage 9: Universal External Memory Bus, Active Path Compute, Capsules, & Streaming Vision ---
+
+    def list_external_spaces(self) -> dict[str, Any]:
+        return {"spaces": self.external_bus.list_spaces(), "stats": self.external_bus.stats()}
+
+    def read_external_window(self, space_id: str, offset: int, length: int) -> dict[str, Any]:
+        raw, rcpt = self.external_bus.read_window(space_id, offset, length)
+        return {
+            "data_b64": base64.b64encode(raw).decode("ascii"),
+            "receipt": rcpt.to_dict(),
+            "sha256": rcpt.sha256,
+        }
+
+    def mount_external_space(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        kind = str(payload.get("kind", "")).strip().lower()
+        space_id = payload.get("space_id")
+        if type(space_id) is not str or not space_id.strip():
+            raise VLRouterError("mount_external_space requires a non-empty string 'space_id'.")
+
+        def _req_i(val: Any, label: str) -> int:
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise VLRouterError(f"mount_external_space {label!r} must be an integer (not bool).")
+            return val
+
+        if kind == "procedural":
+            tile_b64 = payload.get("tile_b64")
+            tile = base64.b64decode(str(tile_b64).encode("ascii"), validate=True) if tile_b64 else None
+            mount = ProceduralExternalSpaceMount(
+                space_id=space_id,
+                total_bytes=_req_i(payload["total_bytes"], "total_bytes"),
+                tile=tile,
+                stride_header=bool(payload.get("stride_header", False)),
+                stride_step=_req_i(payload.get("stride_step", 37), "stride_step"),
+                block_size=_req_i(payload.get("block_size", 512), "block_size"),
+            )
+        elif kind == "http":
+            server_allow = set(self.allowed_external_hosts)
+            raw_allow = payload.get("allowed_hosts")
+            if raw_allow is not None:
+                if (
+                    isinstance(raw_allow, (str, bytes))
+                    or not isinstance(raw_allow, list)
+                    or any(type(h) is not str or not h.strip() for h in raw_allow)
+                ):
+                    raise VLRouterError("mount_external_space 'allowed_hosts' must be a list of non-empty hostnames.")
+                req_hosts = tuple(h.strip().lower() for h in raw_allow)
+                unauthorized = [h for h in req_hosts if h not in server_allow]
+                if unauthorized:
+                    raise AuthorityRefusedError(
+                        f"Refused caller attempt to widen daemon allowed_external_hosts with {unauthorized!r} "
+                        f"(daemon allows only {sorted(server_allow)})."
+                    )
+                effective_allow: tuple[str, ...] = req_hosts
+            else:
+                effective_allow = self.allowed_external_hosts
+            raw_tb = payload.get("total_bytes")
+            mount = HttpRangeSpaceMount(
+                space_id=space_id,
+                url=str(payload["url"]),
+                allowed_hosts=effective_allow,
+                total_bytes=(None if raw_tb is None else _req_i(raw_tb, "total_bytes")),
+            )
+        elif kind == "bytes":
+            raw_b64 = payload.get("data_b64")
+            if type(raw_b64) is not str:
+                raise VLRouterError("mount_external_space kind='bytes' requires string 'data_b64'.")
+            raw = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+            mount = MemoryMapSpaceMount.from_buffer(space_id, raw)
+        else:
+            raise VLRouterError(f"Unsupported HTTP external mount kind {kind!r} (use procedural, http, or bytes).")
+        return self.external_bus.mount(mount, replace=bool(payload.get("replace", True)))
+
+    def execute_path_compute(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if "hops" in payload:
+            return self.path_fabric.execute_pipeline(
+                list(payload["hops"]),
+                pipeline_id=str(payload.get("pipeline_id", "daemon.path")),
+                initial_input=payload.get("initial_input"),
+            )
+        if "stage" in payload:
+            res = execute_local_path_stage(
+                payload["stage"],
+                external_bus=self.external_bus,
+                incoming_payload=payload.get("incoming_payload"),
+                hop_id=str(payload.get("hop_id", "daemon.hop")),
+            )
+            res["output_digest"] = domain_digest("vl.path-payload.v1", res["output"])
+            return res
+        raise VLRouterError("execute_path_compute requires 'hops' or 'stage'.")
+
+    def navigate_capsule(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self.router.route({"kind": "capsule_navigate", "payload": dict(payload)}).to_dict()
+
+    def scan_stream(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self.router.route({"kind": "stream_vision", "payload": dict(payload)}).to_dict()
 
 
 # ============================================================================
@@ -381,8 +726,22 @@ class VLDaemonHTTPServer:
                     for hk, hv in extra_headers.items():
                         self.send_header(hk, hv)
                 self.send_header("Content-Length", str(len(raw)))
+                if status_code == 401:
+                    self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
+                self.wfile.flush()
+                if status_code == 401:
+                    # RFC 9112 §9.6 graceful tear-down: half-close write side and discard
+                    # small unread POST bytes so Windows Winsock delivers 401 without TCP RST.
+                    self.close_connection = True
+                    try:
+                        self.connection.shutdown(socket.SHUT_WR)
+                        if self.command in ("POST", "PUT", "PATCH"):
+                            self.connection.settimeout(0.05)
+                            self.connection.recv(4096)
+                    except OSError:
+                        pass
 
             def _check_auth(self) -> bool:
                 if expected_token is None:
@@ -451,11 +810,21 @@ class VLDaemonHTTPServer:
                     elif path.startswith("/v1/vi/claims/"):
                         topic = urllib.parse.unquote(path[len("/v1/vi/claims/"):])
                         self._send_json(200, rt.get_vi_topic_claims(topic))
+                    elif path == "/v1/ext/spaces":
+                        self._send_json(200, rt.list_external_spaces())
+                    elif path == "/v1/ext/window":
+                        qs = urllib.parse.parse_qs(
+                            self.path.split("?", 1)[1] if "?" in self.path else ""
+                        )
+                        sid = str((qs.get("space_id") or [""])[0])
+                        off = int((qs.get("offset") or ["0"])[0])
+                        ln = int((qs.get("length") or ["0"])[0])
+                        self._send_json(200, rt.read_external_window(sid, off, ln))
                     else:
                         self._send_json(404, {"error": f"Unknown GET route {path!r}"})
                 except (AuthorityRefusedError, EpistemicAdmissionError) as exc:
                     self._send_json(403, {"error": str(exc)})
-                except (VLRouterError, CanonicalError, ValueError, KeyError) as exc:
+                except (VLRouterError, CanonicalError, CapsuleError, ExternalBusError, ValueError, KeyError) as exc:
                     self._send_json(400, {"error": str(exc)})
                 except Exception as exc:  # noqa: BLE001  # pragma: no cover
                     self._send_json(500, {"error": str(exc)})
@@ -482,13 +851,25 @@ class VLDaemonHTTPServer:
                         self._send_json(200, rt.observe_raw(body))
                     elif path == "/v1/inspect-model":
                         self._send_json(200, rt.inspect_model(body))
+                    elif path == "/v1/procedural/synthesize":
+                        self._send_json(200, rt.synthesize_procedural(body))
+                    elif path == "/v1/navigate/raw":
+                        self._send_json(200, rt.navigate_raw(body))
+                    elif path == "/v1/ext/mount":
+                        self._send_json(200, rt.mount_external_space(body))
+                    elif path == "/v1/path/execute":
+                        self._send_json(200, rt.execute_path_compute(body))
+                    elif path == "/v1/capsule/navigate":
+                        self._send_json(200, rt.navigate_capsule(body))
+                    elif path == "/v1/stream/scan":
+                        self._send_json(200, rt.scan_stream(body))
                     elif path == "/v1/audit":
                         self._send_json(200, rt.audit_bundle(body))
                     else:
                         self._send_json(404, {"error": f"Unknown POST route {path!r}"})
                 except (AuthorityRefusedError, EpistemicAdmissionError) as exc:
                     self._send_json(403, {"error": str(exc)})
-                except (VLRouterError, CanonicalError, ValueError, KeyError) as exc:
+                except (VLRouterError, CanonicalError, CapsuleError, ExternalBusError, ValueError, KeyError) as exc:
                     self._send_json(400, {"error": str(exc)})
                 except Exception as exc:  # noqa: BLE001  # pragma: no cover
                     self._send_json(500, {"error": str(exc)})
@@ -621,6 +1002,31 @@ class VLDaemonClient:
 
     def inspect_model(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         return self._req("POST", "/v1/inspect-model", payload)
+
+    def synthesize_procedural(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/procedural/synthesize", payload)
+
+    def navigate_raw(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/navigate/raw", payload)
+
+    def list_external_spaces(self) -> dict[str, Any]:
+        return self._req("GET", "/v1/ext/spaces")
+
+    def read_external_window(self, space_id: str, offset: int, length: int) -> dict[str, Any]:
+        q = urllib.parse.urlencode({"length": length, "offset": offset, "space_id": space_id})
+        return self._req("GET", f"/v1/ext/window?{q}")
+
+    def mount_external_space(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/ext/mount", payload)
+
+    def execute_path_compute(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/path/execute", payload)
+
+    def navigate_capsule(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/capsule/navigate", payload)
+
+    def scan_stream(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        return self._req("POST", "/v1/stream/scan", payload)
 
     def audit_bundle(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
         return self._req("POST", "/v1/audit", bundle)

@@ -18,6 +18,7 @@ import struct
 
 from vl.accel import BRIDGE
 from vl.canonical import sha256_hex
+from vl.capsule import ExternalSpaceAnchor, KeyStateCapsule
 
 MASK32: int = 0xFFFF_FFFF
 RV_MEM_SIZE: int = 64 * 1024
@@ -158,7 +159,13 @@ class Rv32Machine:
         self.r[2] = mem_size - 16
         self.pc = e_entry
 
-    def _try_lift_loop(self, loop_pc: int) -> tuple[bool, str, int, int]:
+    def _try_lift_loop(
+        self,
+        loop_pc: int,
+        *,
+        capsule_interpreter: str = "auto",
+        collect_capsules: list[dict[str, object]] | None = None,
+    ) -> tuple[bool, str, int, int]:
         """Inspect backward countdown loop at `loop_pc`. Returns `(lifted, status, retired_delta, work_delta)`."""
         branch_pc = -1
         cnt_reg = -1
@@ -288,8 +295,45 @@ class Rv32Machine:
                         new_row[col] = ((a_v - b_v) if is_sub else (a_v + b_v)) & MASK32
                 mat[d_idx] = new_row
 
-            # Fast 1-register LCG jump directly through `vl-core` `BRIDGE.lcg_jump_u64`!
-            if len(tracked) == 1:
+            if collect_capsules is not None or capsule_interpreter != "auto":
+                block_bytes = bytes(self.mem[loop_pc : branch_pc + 4])
+                anchor = ExternalSpaceAnchor(
+                    space_id="rv32:guest-ram",
+                    offset=loop_pc,
+                    length=len(block_bytes),
+                    sha256=sha256_hex(block_bytes),
+                    scope="OBSERVED_RANGE",
+                )
+                pre_cap = KeyStateCapsule.from_affine_z32(
+                    capsule_id=f"rv32.z32.0x{loop_pc:x}",
+                    values=[self.r[reg] for reg in tracked] + [1],
+                    matrix=mat,
+                    clock_id="rv32.loop",
+                    origin=0,
+                    stride=1,
+                    tick=0,
+                    intention_scope="rv32:basic-block-z32",
+                    rv32_meta={
+                        "cnt_reg": cnt_reg,
+                        "loop_pc": loop_pc,
+                        "reg_ids": list(tracked),
+                        "trips_remaining": trips,
+                    },
+                    external_anchors=(anchor,),
+                )
+                post_cap, nav_rep = pre_cap.navigate(trips, interpreter=capsule_interpreter)
+                new_vals = post_cap.state["values"]
+                for i, reg in enumerate(tracked):
+                    self.r[reg] = int(new_vals[i]) & MASK32
+                if collect_capsules is not None:
+                    collect_capsules.append(
+                        {
+                            "navigation": nav_rep,
+                            "post_capsule": post_cap.to_dict(),
+                            "pre_capsule": pre_cap.to_dict(),
+                        }
+                    )
+            elif len(tracked) == 1:
                 a_coeff = mat[0][0]
                 c_coeff = mat[0][1]
                 self.r[tracked[0]] = BRIDGE.lcg_jump_u64(a_coeff, c_coeff, 1 << 32, self.r[tracked[0]], trips)
@@ -369,8 +413,48 @@ class Rv32Machine:
 
         x0_mask = sum((self.r[tracked[idx]] & MASK32) << (32 * idx) for idx in range(len(tracked)))
         x0_words = array("Q", ((x0_mask >> (64 * u)) & ((1 << 64) - 1) for u in range(n_words)))
-        xt_words = BRIDGE.gf2_affine_pow_u64(a_cols, b_words, x0_words, n_words, trips)
-        xt_mask = sum(int(xt_words[u]) << (64 * u) for u in range(n_words))
+        if collect_capsules is not None or capsule_interpreter != "auto":
+            block_bytes = bytes(self.mem[loop_pc : branch_pc + 4])
+            anchor = ExternalSpaceAnchor(
+                space_id="rv32:guest-ram",
+                offset=loop_pc,
+                length=len(block_bytes),
+                sha256=sha256_hex(block_bytes),
+                scope="OBSERVED_RANGE",
+            )
+            pre_cap = KeyStateCapsule.from_gf2_affine(
+                capsule_id=f"rv32.gf2.0x{loop_pc:x}",
+                n_words=n_words,
+                x_words=list(x0_words),
+                b_words=list(b_words),
+                a_cols=list(a_cols),
+                clock_id="rv32.loop",
+                origin=0,
+                stride=1,
+                tick=0,
+                intention_scope="rv32:basic-block-gf2",
+                rv32_meta={
+                    "cnt_reg": cnt_reg,
+                    "loop_pc": loop_pc,
+                    "reg_ids": list(tracked),
+                    "trips_remaining": trips,
+                },
+                external_anchors=(anchor,),
+            )
+            post_cap, nav_rep = pre_cap.navigate(trips, interpreter=capsule_interpreter)
+            xt_words_int = [int(w, 10) for w in post_cap.state["words_dec"]]
+            xt_mask = sum(xt_words_int[u] << (64 * u) for u in range(n_words))
+            if collect_capsules is not None:
+                collect_capsules.append(
+                    {
+                        "navigation": nav_rep,
+                        "post_capsule": post_cap.to_dict(),
+                        "pre_capsule": pre_cap.to_dict(),
+                    }
+                )
+        else:
+            xt_words = BRIDGE.gf2_affine_pow_u64(a_cols, b_words, x0_words, n_words, trips)
+            xt_mask = sum(int(xt_words[u]) << (64 * u) for u in range(n_words))
         for idx, reg in enumerate(tracked):
             self.r[reg] = (xt_mask >> (32 * idx)) & MASK32
 
@@ -378,7 +462,14 @@ class Rv32Machine:
         self.pc = (branch_pc + 4) & MASK32
         return True, "LIFTED_F2_LINEAR", w_ref, w_gnd
 
-    def run(self, *, enable_lifting: bool = False, max_steps: int = 10_000_000) -> Rv32RunReport:
+    def run(
+        self,
+        *,
+        enable_lifting: bool = False,
+        max_steps: int = 10_000_000,
+        capsule_interpreter: str = "auto",
+        collect_capsules: list[dict[str, object]] | None = None,
+    ) -> Rv32RunReport:
         steps = 0
         retired = 0
         work = 0
@@ -393,7 +484,11 @@ class Rv32Machine:
             if (self.pc & 3) != 0 or self.pc < 0 or self.pc + 4 > self.mem_size:
                 raise RuntimeError(f"RV32IM misaligned or out-of-bounds PC 0x{self.pc:08x}.")
             if enable_lifting and self.pc != last_checked_pc:
-                lifted, st, r_add, w_add = self._try_lift_loop(self.pc)
+                lifted, st, r_add, w_add = self._try_lift_loop(
+                    self.pc,
+                    capsule_interpreter=capsule_interpreter,
+                    collect_capsules=collect_capsules,
+                )
                 if lifted:
                     retired += r_add
                     work += w_add

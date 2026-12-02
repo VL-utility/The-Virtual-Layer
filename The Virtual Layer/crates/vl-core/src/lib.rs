@@ -2393,6 +2393,1132 @@ pub unsafe extern "C" fn vl_rho_atlas_build_i32(
 }
 
 // ============================================================================
+// 11. Universal Shareable Key State Capsule (`VLKC` v1 Binary Stepper)
+//     Supports:
+//       Kind 1: `lcg_mod` (u64 dual-derivation modular affine jump)
+//       Kind 2: `cubic_shear_u32` (bijective Word32 cubic shear, signed steps)
+//       Kind 3: `affine_z32` / `rv32_block_z32` (1..=5D matrix power mod 2^32)
+//       Kind 4: `gf2_affine` / `rv32_block_gf2` (1..=8 u64-word Four-Russians GF(2))
+// ============================================================================
+
+pub const VLKC_MAGIC: [u8; 4] = *b"VLKC";
+pub const VLKC_VERSION: u8 = 1;
+pub const VLKC_HEADER_LEN: usize = 64;
+pub const VLKC_KIND_LCG_MOD: u8 = 1;
+pub const VLKC_KIND_CUBIC_SHEAR_U32: u8 = 2;
+pub const VLKC_KIND_AFFINE_Z32: u8 = 3;
+pub const VLKC_KIND_GF2_AFFINE: u8 = 4;
+
+#[inline]
+fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+#[inline]
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+#[inline]
+fn read_i64_le(buf: &[u8], off: usize) -> i64 {
+    i64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+fn mat_mul_z32(dim: usize, a: &[u32; 25], b: &[u32; 25]) -> [u32; 25] {
+    let mut out = [0u32; 25];
+    for i in 0..dim {
+        for k in 0..dim {
+            let aik = a[i * dim + k];
+            if aik != 0 {
+                for j in 0..dim {
+                    out[i * dim + j] =
+                        out[i * dim + j].wrapping_add(aik.wrapping_mul(b[k * dim + j]));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn mat_pow_vec_z32(dim: usize, mat: &[u32; 25], state: &[u32; 5], steps: u64) -> [u32; 5] {
+    let mut acc = [0u32; 25];
+    for i in 0..dim {
+        acc[i * dim + i] = 1;
+    }
+    let mut cur = *mat;
+    let mut n = steps;
+    while n > 0 {
+        if (n & 1) == 1 {
+            acc = mat_mul_z32(dim, &cur, &acc);
+        }
+        n >>= 1;
+        if n > 0 {
+            cur = mat_mul_z32(dim, &cur, &cur);
+        }
+    }
+    let mut out = [0u32; 5];
+    for i in 0..dim {
+        let mut s = 0u32;
+        for j in 0..dim {
+            s = s.wrapping_add(acc[i * dim + j].wrapping_mul(state[j]));
+        }
+        out[i] = s;
+    }
+    out
+}
+
+/// Step a binary `VLKC` v1 capsule by `delta_steps`, writing the updated `VLKC` bytes to `out`
+/// and its 32-byte FIPS 180-4 SHA-256 wire digest to `digest_out`.
+/// Returns the output byte length (`> 0`) on success, or a negative error code on refusal.
+pub fn capsule_step_binary(
+    input: &[u8],
+    delta_steps: i64,
+    out: &mut [u8],
+    digest_out: &mut [u8; 32],
+) -> i32 {
+    if input.len() < VLKC_HEADER_LEN || out.len() < input.len() {
+        return -1;
+    }
+    if input[0..4] != VLKC_MAGIC || input[4] != VLKC_VERSION {
+        return -2;
+    }
+    let kind = input[5];
+    let flags = read_u16_le(input, 6);
+    if (flags & !1u16) != 0 {
+        return -2;
+    }
+    if (flags & 1u16) != 0 && kind != VLKC_KIND_AFFINE_Z32 && kind != VLKC_KIND_GF2_AFFINE {
+        return -2;
+    }
+    let origin = read_i64_le(input, 8);
+    let stride = read_u64_le(input, 16);
+    let tick = read_i64_le(input, 24);
+    if stride == 0 {
+        return -2;
+    }
+    let diff = (tick as i128) - (origin as i128);
+    if diff.rem_euclid(stride as i128) != 0 {
+        return -2;
+    }
+    let Some(step_delta) = (delta_steps as i128).checked_mul(stride as i128) else {
+        return -4;
+    };
+    let Some(new_tick_i128) = (tick as i128).checked_add(step_delta) else {
+        return -4;
+    };
+    if new_tick_i128 < (i64::MIN as i128) || new_tick_i128 > (i64::MAX as i128) {
+        return -4;
+    }
+    let new_tick = new_tick_i128 as i64;
+
+    match kind {
+        VLKC_KIND_LCG_MOD => {
+            if input.len() != 96 || delta_steps < 0 {
+                return -3;
+            }
+            let a = read_u64_le(input, 64);
+            let c = read_u64_le(input, 72);
+            let modulus = read_u64_le(input, 80);
+            let x0 = read_u64_le(input, 88);
+            if modulus < 2 || x0 >= modulus {
+                return -2;
+            }
+            let y_monoid = lcg_jump_monoid_u64(a, c, modulus, x0, delta_steps as u64);
+            let y_matrix = lcg_jump_matrix_u64(a, c, modulus, x0, delta_steps as u64);
+            if y_monoid != y_matrix {
+                return -5;
+            }
+            out[..96].copy_from_slice(input);
+            out[24..32].copy_from_slice(&new_tick.to_le_bytes());
+            out[88..96].copy_from_slice(&y_monoid.to_le_bytes());
+            *digest_out = sha256_bytes(&out[..96]);
+            96
+        }
+        VLKC_KIND_CUBIC_SHEAR_U32 => {
+            if input.len() != 72 {
+                return -3;
+            }
+            let x0 = read_u32_le(input, 64);
+            let k = read_u32_le(input, 68);
+            let Ok(y) = reversible_shear_jump_u32(x0, k, delta_steps) else {
+                return -2;
+            };
+            out[..72].copy_from_slice(input);
+            out[24..32].copy_from_slice(&new_tick.to_le_bytes());
+            out[64..68].copy_from_slice(&y.to_le_bytes());
+            *digest_out = sha256_bytes(&out[..72]);
+            72
+        }
+        VLKC_KIND_AFFINE_Z32 => {
+            if input.len() < 68 || delta_steps < 0 {
+                return -3;
+            }
+            let dim = input[64] as usize;
+            if dim == 0 || dim > 5 || input[65] != 0 || input[66] != 0 || input[67] != 0 {
+                return -2;
+            }
+            let expected_len = 68 + 4 * dim + 4 * dim * dim;
+            if input.len() != expected_len {
+                return -3;
+            }
+            let mut state = [0u32; 5];
+            let mut mat = [0u32; 25];
+            for (i, slot) in state.iter_mut().enumerate().take(dim) {
+                *slot = read_u32_le(input, 68 + 4 * i);
+            }
+            let mat_off = 68 + 4 * dim;
+            for (i, slot) in mat.iter_mut().enumerate().take(dim * dim) {
+                *slot = read_u32_le(input, mat_off + 4 * i);
+            }
+            let next_state = mat_pow_vec_z32(dim, &mat, &state, delta_steps as u64);
+            out[..expected_len].copy_from_slice(input);
+            out[24..32].copy_from_slice(&new_tick.to_le_bytes());
+            for (i, &val) in next_state.iter().enumerate().take(dim) {
+                out[68 + 4 * i..68 + 4 * i + 4].copy_from_slice(&val.to_le_bytes());
+            }
+            *digest_out = sha256_bytes(&out[..expected_len]);
+            expected_len as i32
+        }
+        VLKC_KIND_GF2_AFFINE => {
+            if input.len() < 68 || delta_steps < 0 {
+                return -3;
+            }
+            let n_words = input[64] as usize;
+            if n_words == 0 || n_words > 8 || input[65] != 0 || input[66] != 0 || input[67] != 0 {
+                return -2;
+            }
+            let mat_u64s = 64 * n_words * n_words;
+            let expected_len = 68 + 8 * n_words + 8 * n_words + 8 * mat_u64s;
+            if input.len() != expected_len {
+                return -3;
+            }
+            let mut x0 = [0u64; 8];
+            let mut b = [0u64; 8];
+            let mut x_out = [0u64; 8];
+            for (i, slot) in x0.iter_mut().enumerate().take(n_words) {
+                *slot = read_u64_le(input, 68 + 8 * i);
+            }
+            let b_off = 68 + 8 * n_words;
+            for (i, slot) in b.iter_mut().enumerate().take(n_words) {
+                *slot = read_u64_le(input, b_off + 8 * i);
+            }
+            let a_off = b_off + 8 * n_words;
+            let mut a_cols = vec![0u64; mat_u64s];
+            for (i, slot) in a_cols.iter_mut().enumerate() {
+                *slot = read_u64_le(input, a_off + 8 * i);
+            }
+            let rc = gf2_affine_pow_col_major(
+                &a_cols,
+                &b[..n_words],
+                &x0[..n_words],
+                n_words,
+                delta_steps as u64,
+                &mut x_out[..n_words],
+            );
+            if rc != 0 {
+                return rc;
+            }
+            out[..expected_len].copy_from_slice(input);
+            out[24..32].copy_from_slice(&new_tick.to_le_bytes());
+            for (i, &word) in x_out.iter().enumerate().take(n_words) {
+                out[68 + 8 * i..68 + 8 * i + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            *digest_out = sha256_bytes(&out[..expected_len]);
+            expected_len as i32
+        }
+        _ => -2,
+    }
+}
+
+/// C-ABI entry point: step a binary `VLKC` v1 key-state capsule by `delta_steps`.
+///
+/// # Safety
+///
+/// `in_ptr` must be valid for `in_len` readable bytes, `out_ptr` must be valid for `out_cap`
+/// writable bytes (`out_cap >= in_len`), `digest_out32` must be valid for 32 writable bytes,
+/// and output buffers must not alias each other or `in_ptr`.
+#[no_mangle]
+pub unsafe extern "C" fn vl_capsule_step_binary(
+    in_ptr: *const u8,
+    in_len: usize,
+    delta_steps: i64,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    digest_out32: *mut u8,
+) -> i32 {
+    let (Some((ia, ib)), Some((oa, ob)), Some((da, db))) = (
+        valid_slice_span(in_ptr, in_len),
+        valid_slice_span(out_ptr as *const u8, out_cap),
+        valid_slice_span(digest_out32 as *const u8, 32),
+    ) else {
+        return -1;
+    };
+    if in_len < VLKC_HEADER_LEN || out_cap < in_len {
+        return -1;
+    }
+    if ranges_overlap(oa, ob, ia, ib)
+        || ranges_overlap(da, db, ia, ib)
+        || ranges_overlap(da, db, oa, ob)
+    {
+        return -1;
+    }
+    let input = slice::from_raw_parts(in_ptr, in_len);
+    let out = slice::from_raw_parts_mut(out_ptr, out_cap);
+    let mut dg = [0u8; 32];
+    let rc = capsule_step_binary(input, delta_steps, out, &mut dg);
+    if rc > 0 {
+        slice::from_raw_parts_mut(digest_out32, 32).copy_from_slice(&dg);
+    }
+    rc
+}
+
+// ============================================================================
+// 12. Real-Time Native Streaming Structural Vision (`M9.2`)
+//     Zero per-window heap allocation, deterministic modality classification,
+//     signed feature projection, exact two-timescale ActiveStreamObserver,
+//     and incremental online repeat/stride law detection.
+// ============================================================================
+
+const STREAM_MAX_DIM: usize = 1024;
+const STREAM_FEATURE_COUNT: usize = 48;
+
+pub const MODALITY_BYTES: u8 = 0;
+pub const MODALITY_TEXT: u8 = 1;
+pub const MODALITY_JSON: u8 = 2;
+pub const MODALITY_HTML: u8 = 3;
+pub const MODALITY_TABLE: u8 = 4;
+pub const MODALITY_HTTP: u8 = 5;
+pub const MODALITY_RV32: u8 = 6;
+
+pub const ROUTE_WARMUP: u8 = 0;
+pub const ROUTE_ROUTINE: u8 = 1;
+pub const ROUTE_INSPECT: u8 = 2;
+pub const ROUTE_NOVEL: u8 = 3;
+
+pub const LAW_NONE: u8 = 0;
+pub const LAW_REPEAT: u8 = 1;
+pub const LAW_STRIDE: u8 = 2;
+pub const LAW_STATIONARY: u8 = 3;
+
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn starts_with_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
+    if hay.len() < needle.len() {
+        return false;
+    }
+    for (&a, &b) in hay.iter().zip(needle.iter()) {
+        if a.to_ascii_lowercase() != b {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn is_valid_rv32_opcode(op: u8) -> bool {
+    matches!(
+        op,
+        0x03 | 0x13 | 0x17 | 0x23 | 0x33 | 0x37 | 0x63 | 0x67 | 0x6F | 0x73
+    )
+}
+
+#[inline]
+fn validate_stream_cfg(cfg: &[f64; 12]) -> bool {
+    for &v in cfg {
+        if !v.is_finite() {
+            return false;
+        }
+    }
+    let (fw, fa, sa, gain, max_fa, max_sa, err_a, min_s, ins_r, nov_r, set_r, cur_s) = (
+        cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7], cfg[8], cfg[9], cfg[10],
+        cfg[11],
+    );
+    (0.0..=1.0).contains(&fw)
+        && (0.0..=1.0).contains(&fa)
+        && (0.0..=1.0).contains(&sa)
+        && (0.0..=1.0).contains(&gain)
+        && (0.0..=1.0).contains(&max_fa)
+        && (0.0..=1.0).contains(&max_sa)
+        && (0.0..=1.0).contains(&err_a)
+        && fa <= max_fa
+        && sa <= max_sa
+        && min_s > 0.0
+        && cur_s >= 0.0
+        && set_r > 0.0
+        && set_r < ins_r
+        && ins_r < nov_r
+        && nov_r > 1.0
+}
+
+#[inline]
+fn det_ln_poly(s: f64) -> f64 {
+    // Pure IEEE-754 binary64 arithmetic Horner evaluation of 2*s*sum_{k=0}^9 s^{2k}/(2k+1).
+    // Bit-identical across Windows MSVC, Linux glibc, and Python (zero OS libm calls).
+    let z = s * s;
+    let mut p = f64::from_bits(0x3faa_f286_bca1_af28); // 1/19
+    p = p * z + f64::from_bits(0x3fae_1e1e_1e1e_1e1e); // 1/17
+    p = p * z + f64::from_bits(0x3fb1_1111_1111_1111); // 1/15
+    p = p * z + f64::from_bits(0x3fb3_b13b_13b1_3b14); // 1/13
+    p = p * z + f64::from_bits(0x3fb7_45d1_745d_1746); // 1/11
+    p = p * z + f64::from_bits(0x3fbc_71c7_1c71_c71c); // 1/9
+    p = p * z + f64::from_bits(0x3fc2_4924_9249_2492); // 1/7
+    p = p * z + f64::from_bits(0x3fc9_9999_9999_999a); // 1/5
+    p = p * z + f64::from_bits(0x3fd5_5555_5555_5555); // 1/3
+    (2.0 * s) * (p * z + 1.0)
+}
+
+#[inline]
+fn det_split_f64(mut x: f64) -> (i32, f64) {
+    let mut bits = x.to_bits();
+    let mut exp_bits = ((bits >> 52) & 0x7FF) as i32;
+    let mut e_adj = 0i32;
+    if exp_bits == 0 {
+        x *= 18_014_398_509_481_984.0; // 2^54
+        bits = x.to_bits();
+        exp_bits = ((bits >> 52) & 0x7FF) as i32;
+        e_adj = -54;
+    }
+    let mut e = (exp_bits - 1023) + e_adj;
+    let mut m = f64::from_bits(0x3FF0_0000_0000_0000u64 | (bits & 0x000F_FFFF_FFFF_FFFFu64));
+    if m >= f64::from_bits(0x3FF6_A09E_667F_3BCDu64) {
+        m *= 0.5;
+        e += 1;
+    }
+    (e, m)
+}
+
+#[inline]
+fn det_ln_f64(x: f64) -> f64 {
+    let (e, m) = det_split_f64(x);
+    let s = (m - 1.0) / (m + 1.0);
+    let ln_m = det_ln_poly(s);
+    let ef = e as f64;
+    ef * f64::from_bits(0x3FE6_2E42_FEE0_0000u64)
+        + (ef * f64::from_bits(0x3DEA_39EF_3579_3C76u64) + ln_m)
+}
+
+#[inline]
+fn det_log2_f64(x: f64) -> f64 {
+    let (e, m) = det_split_f64(x);
+    let s = (m - 1.0) / (m + 1.0);
+    let ln_m = det_ln_poly(s);
+    (e as f64) + ln_m * f64::from_bits(0x3FF7_1547_652B_82FEu64)
+}
+
+#[inline]
+fn det_ln1p_f64(x: f64) -> f64 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    if x < 0.4 {
+        let u = x / (2.0 + x);
+        return det_ln_poly(u);
+    }
+    det_ln_f64(1.0 + x)
+}
+
+fn classify_and_extract_window(
+    window: &[u8],
+    feats_out: &mut [f64; STREAM_FEATURE_COUNT],
+) -> (u8, u64) {
+    let n = window.len();
+    for slot in feats_out.iter_mut() {
+        *slot = 0.0;
+    }
+    if n == 0 {
+        return (MODALITY_BYTES, 0);
+    }
+
+    let mut hist = [0u32; 256];
+    let mut sum_bytes: u64 = 0;
+    let mut sum_sq: u64 = 0;
+    let mut transitions: u32 = 0;
+    let mut prev_b = window[0];
+    let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
+
+    for &b in window {
+        hist[b as usize] += 1;
+        let bu = b as u64;
+        sum_bytes += bu;
+        sum_sq += bu * bu;
+        if b != prev_b {
+            transitions += 1;
+            prev_b = b;
+        }
+        fnv ^= bu;
+        fnv = fnv.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    let inv_n = 1.0 / (n as f64);
+    let mut printable: u32 = 0;
+    let mut whitespace: u32 = 0;
+    let mut digits: u32 = 0;
+    let mut alpha_upper: u32 = 0;
+    let mut alpha_lower: u32 = 0;
+    let mut ctrl_bad: u32 = 0;
+    let mut high_bit: u32 = 0;
+    let mut entropy: f64 = 0.0;
+    let mut unique_bytes: u32 = 0;
+
+    for (byte_val, &cnt) in hist.iter().enumerate() {
+        if cnt == 0 {
+            continue;
+        }
+        unique_bytes += 1;
+        let p = (cnt as f64) * inv_n;
+        entropy -= p * det_log2_f64(p);
+        match byte_val {
+            0..=8 | 14..=31 | 127 => ctrl_bad += cnt,
+            9 | 10 | 11 | 12 | 13 | 32 => {
+                whitespace += cnt;
+                printable += cnt;
+            }
+            48..=57 => {
+                digits += cnt;
+                printable += cnt;
+            }
+            65..=90 => {
+                alpha_upper += cnt;
+                printable += cnt;
+            }
+            97..=122 => {
+                alpha_lower += cnt;
+                printable += cnt;
+            }
+            33..=126 => printable += cnt,
+            _ => high_bit += cnt,
+        }
+    }
+
+    let c_lbrace = hist[b'{' as usize];
+    let c_rbrace = hist[b'}' as usize];
+    let c_lbrack = hist[b'[' as usize];
+    let c_rbrack = hist[b']' as usize];
+    let c_colon = hist[b':' as usize];
+    let c_comma = hist[b',' as usize];
+    let c_quote = hist[b'"' as usize];
+    let c_lt = hist[b'<' as usize];
+    let c_gt = hist[b'>' as usize];
+    let c_slash = hist[b'/' as usize];
+    let c_eq = hist[b'=' as usize];
+    let c_tab = hist[b'\t' as usize];
+    let c_nl = hist[b'\n' as usize];
+    let c_cr = hist[b'\r' as usize];
+    let c_nul = hist[0];
+
+    // Check RV32 opcode density on 4-byte aligned binary windows
+    let mut rv32_hits: u32 = 0;
+    let n_words32 = n / 4;
+    if n >= 16 && (n & 3) == 0 && (ctrl_bad > 0 || high_bit > 0) {
+        for idx in 0..n_words32 {
+            let op = window[4 * idx] & 0x7F;
+            if is_valid_rv32_opcode(op) {
+                rv32_hits += 1;
+            }
+        }
+    }
+
+    // Leading non-whitespace slice for fast prefix classification
+    let mut lead = 0usize;
+    while lead < n && matches!(window[lead], b' ' | b'\t' | b'\r' | b'\n') {
+        lead += 1;
+    }
+    let trimmed = &window[lead..];
+    let head = &window[..core::cmp::min(n, 256)];
+    let has_nl = c_nl > 0 || c_cr > 0;
+    let is_http = has_nl
+        && (head.starts_with(b"HTTP/1.")
+            || head.starts_with(b"HTTP/2 ")
+            || head.starts_with(b"GET ")
+            || head.starts_with(b"POST ")
+            || head.starts_with(b"PUT ")
+            || head.starts_with(b"DELETE ")
+            || head.starts_with(b"HEAD ")
+            || head.starts_with(b"PATCH "));
+
+    let printable_ratio = (printable as f64) * inv_n;
+    let modality = if is_http {
+        MODALITY_HTTP
+    } else if ctrl_bad == 0
+        && printable_ratio >= 0.90
+        && !trimmed.is_empty()
+        && (trimmed[0] == b'{' || trimmed[0] == b'[')
+        && (c_colon > 0 || c_comma > 0 || c_rbrace > 0 || c_rbrack > 0)
+    {
+        MODALITY_JSON
+    } else if ctrl_bad == 0
+        && printable_ratio >= 0.90
+        && (starts_with_ascii_ci(trimmed, b"<!doctype html")
+            || starts_with_ascii_ci(trimmed, b"<html")
+            || starts_with_ascii_ci(trimmed, b"<body")
+            || starts_with_ascii_ci(trimmed, b"<div")
+            || starts_with_ascii_ci(trimmed, b"<a ")
+            || (c_lt >= 2 && c_gt >= 2 && c_slash >= 1))
+    {
+        MODALITY_HTML
+    } else if ctrl_bad == 0 && high_bit == 0 && printable_ratio >= 0.95 {
+        // Quick delimited table check (comma or tab across first >=2 non-empty lines)
+        let mut is_table = false;
+        if c_nl >= 1 && (c_comma >= 2 || c_tab >= 2) {
+            for &delim in b",\t" {
+                let mut line_counts = [0u32; 4];
+                let mut n_lines = 0usize;
+                let mut cur_cnt = 0u32;
+                let mut has_non_ws = false;
+                for &b in window {
+                    if b == b'\n' {
+                        if has_non_ws {
+                            line_counts[n_lines] = cur_cnt;
+                            n_lines += 1;
+                            if n_lines == 4 {
+                                break;
+                            }
+                        }
+                        cur_cnt = 0;
+                        has_non_ws = false;
+                    } else {
+                        if b == delim {
+                            cur_cnt += 1;
+                        }
+                        if !matches!(b, b' ' | b'\t' | b'\r') {
+                            has_non_ws = true;
+                        }
+                    }
+                }
+                if n_lines < 4 && has_non_ws {
+                    line_counts[n_lines] = cur_cnt;
+                    n_lines += 1;
+                }
+                if n_lines >= 2 && line_counts[0] >= 1 {
+                    let c0 = line_counts[0];
+                    let mut all_eq = true;
+                    for &lc in &line_counts[1..n_lines] {
+                        if lc != c0 {
+                            all_eq = false;
+                            break;
+                        }
+                    }
+                    if all_eq {
+                        is_table = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if is_table {
+            MODALITY_TABLE
+        } else {
+            MODALITY_TEXT
+        }
+    } else if n_words32 >= 4 && (rv32_hits as usize) * 5 >= n_words32 * 3 {
+        MODALITY_RV32
+    } else {
+        MODALITY_BYTES
+    };
+
+    let mean = (sum_bytes as f64) * inv_n;
+    let var = ((sum_sq as f64) * inv_n - mean * mean).max(0.0);
+    let std = var.sqrt();
+
+    // Features 0..24: rich structural statistics
+    feats_out[0] = det_ln1p_f64(n as f64);
+    feats_out[1] = entropy / 8.0;
+    feats_out[2] = (unique_bytes as f64) / 256.0;
+    feats_out[3] = mean / 255.0;
+    feats_out[4] = std / 128.0;
+    feats_out[5] = (transitions as f64) * inv_n;
+    feats_out[6] = printable_ratio;
+    feats_out[7] = (whitespace as f64) * inv_n;
+    feats_out[8] = (digits as f64) * inv_n;
+    feats_out[9] = (alpha_upper as f64) * inv_n;
+    feats_out[10] = (alpha_lower as f64) * inv_n;
+    feats_out[11] = (ctrl_bad as f64) * inv_n;
+    feats_out[12] = (high_bit as f64) * inv_n;
+    feats_out[13] = (c_nul as f64) * inv_n;
+    feats_out[14] = ((c_lbrace + c_rbrace + c_lbrack + c_rbrack) as f64) * inv_n;
+    feats_out[15] = ((c_colon + c_quote) as f64) * inv_n;
+    feats_out[16] = ((c_lt + c_gt + c_slash + c_eq) as f64) * inv_n;
+    feats_out[17] = ((c_comma + c_tab) as f64) * inv_n;
+    feats_out[18] = ((c_nl + c_cr) as f64) * inv_n;
+    feats_out[19] = if n_words32 > 0 {
+        (rv32_hits as f64) / (n_words32 as f64)
+    } else {
+        0.0
+    };
+    feats_out[20] = (window[0] as f64) / 255.0;
+    feats_out[21] = (window[n - 1] as f64) / 255.0;
+    feats_out[22] = (window[n / 2] as f64) / 255.0;
+    feats_out[23] = if is_http { 1.0 } else { 0.0 };
+
+    // Features 24..31: modality one-hot (7 modalities) + bias
+    feats_out[24 + (modality as usize)] = 1.0;
+    feats_out[31] = 1.0;
+
+    // Features 32..48: 16 coarse byte-histogram buckets (16 byte values per bucket)
+    for bucket in 0..16usize {
+        let mut s = 0u32;
+        let base = bucket * 16;
+        for b in 0..16usize {
+            s += hist[base + b];
+        }
+        feats_out[32 + bucket] = (s as f64) * inv_n;
+    }
+
+    // Numeric / structural key for incremental repeat/stride law detection:
+    // Use first little-endian u64 for pure binary/RV32 streams (detects affine/counter streams!),
+    // or full-window FNV-1a signature for structured text/HTTP/JSON/HTML/CSV streams.
+    let window_key = if (modality == MODALITY_BYTES || modality == MODALITY_RV32) && n >= 8 {
+        read_u64_le(window, 0)
+    } else {
+        fnv
+    };
+
+    (modality, window_key)
+}
+
+#[inline]
+fn project_features_to_latent(
+    feats: &[f64; STREAM_FEATURE_COUNT],
+    dim: usize,
+    latent_out: &mut [f64],
+) {
+    for slot in &mut latent_out[..dim] {
+        *slot = 0.0;
+    }
+    for (idx, &raw) in feats.iter().enumerate() {
+        if raw == 0.0 {
+            continue;
+        }
+        let scaled = det_ln1p_f64(raw.abs()).copysign(raw);
+        let h = splitmix64((idx as u64).wrapping_add(0x564C_5356_0001));
+        let slot = (h as usize) % dim;
+        let sign = if ((h >> 32) & 1) == 0 { 1.0 } else { -1.0 };
+        latent_out[slot] += sign * scaled;
+    }
+    let mut norm_sq = 0.0f64;
+    for &v in &latent_out[..dim] {
+        norm_sq += v * v;
+    }
+    let norm = norm_sq.sqrt();
+    if norm > 0.0 {
+        let inv = 1.0 / norm;
+        for v in &mut latent_out[..dim] {
+            *v *= inv;
+        }
+    }
+}
+
+#[inline]
+fn step_active_observer_inplace(
+    latent: &[f64],
+    dim: usize,
+    fast: &mut [f64],
+    slow: &mut [f64],
+    cfg: &mut [f64; 12],
+    seq: &mut u64,
+    stable_steps: &mut u64,
+) -> (u8, f64, f64) {
+    let fw = cfg[0];
+    let fa = cfg[1];
+    let sa = cfg[2];
+    let gain = cfg[3];
+    let max_fa = cfg[4];
+    let max_sa = cfg[5];
+    let err_a = cfg[6];
+    let min_scale = cfg[7];
+    let inspect_r = cfg[8];
+    let novel_r = cfg[9];
+    let settle_r = cfg[10];
+
+    if *seq == 0 {
+        fast[..dim].copy_from_slice(&latent[..dim]);
+        slow[..dim].copy_from_slice(&latent[..dim]);
+        if cfg[11] < min_scale {
+            cfg[11] = min_scale;
+        }
+        *seq = 1;
+        *stable_steps = 0;
+        return (ROUTE_WARMUP, -1.0, -1.0);
+    }
+
+    let one_m_fw = 1.0 - fw;
+    let mut sq_err = 0.0f64;
+    for j in 0..dim {
+        let pred = fw * fast[j] + one_m_fw * slow[j];
+        let d = latent[j] - pred;
+        sq_err += d * d;
+    }
+    let residual = (sq_err / (dim as f64)).sqrt();
+    let scale_before = cfg[11].max(min_scale);
+    let ratio = residual / scale_before;
+    let route = if ratio >= novel_r {
+        ROUTE_NOVEL
+    } else if ratio >= inspect_r {
+        ROUTE_INSPECT
+    } else {
+        ROUTE_ROUTINE
+    };
+    let novelty = ((ratio - 1.0) / (novel_r - 1.0)).clamp(0.0, 1.0);
+    let fa_used = (fa + gain * novelty).min(max_fa);
+    let sa_used = (sa * (1.0 + 4.0 * novelty)).min(max_sa);
+    for j in 0..dim {
+        fast[j] += fa_used * (latent[j] - fast[j]);
+        slow[j] += sa_used * (latent[j] - slow[j]);
+    }
+    let var = (1.0 - err_a) * (cfg[11] * cfg[11]) + err_a * (residual * residual);
+    cfg[11] = var.sqrt().max(min_scale);
+    if ratio <= settle_r {
+        *stable_steps = stable_steps.saturating_add(1);
+    } else {
+        *stable_steps = 0;
+    }
+    *seq = seq.saturating_add(1);
+    (route, residual, ratio)
+}
+
+/// Real-time zero-allocation native Rust streaming Structural Vision scanner (`M9.2`).
+///
+/// # Safety
+///
+/// All pointer arguments must satisfy valid alignment, bounds, and non-overlapping ownership rules:
+/// `fast_ptr` and `slow_ptr` have `dim` writable `f64`s (`1 <= dim <= 1024`), `cfg_state_ptr` has
+/// 12 `f64`s, `meta_ptr` has 10 `u64`s, per-window output arrays have `max_windows` elements,
+/// `out_last_digest32` has 32 writable bytes, and `out_windows_written` points to one `usize`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vl_stream_vision_scan(
+    data_ptr: *const u8,
+    data_len: usize,
+    window_size: usize,
+    dim: usize,
+    fast_ptr: *mut f64,
+    slow_ptr: *mut f64,
+    cfg_state_ptr: *mut f64,
+    meta_ptr: *mut u64,
+    out_routes_ptr: *mut u8,
+    out_modalities_ptr: *mut u8,
+    out_law_flags_ptr: *mut u8,
+    out_residuals_ptr: *mut f64,
+    out_surprises_ptr: *mut f64,
+    out_last_digest32: *mut u8,
+    max_windows: usize,
+    out_windows_written: *mut usize,
+) -> i32 {
+    if window_size == 0 || dim == 0 || dim > STREAM_MAX_DIM {
+        return -2;
+    }
+    let (
+        Some((da, db)),
+        Some((fa, fb)),
+        Some((sa, sb)),
+        Some((ca, cb)),
+        Some((ma, mb)),
+        Some((ra, rb)),
+        Some((moa, mob)),
+        Some((la, lb)),
+        Some((rea, reb)),
+        Some((sua, sub)),
+        Some((dga, dgb)),
+        Some((wa, wb)),
+    ) = (
+        valid_slice_span(data_ptr, data_len),
+        valid_slice_span(fast_ptr as *const f64, dim),
+        valid_slice_span(slow_ptr as *const f64, dim),
+        valid_slice_span(cfg_state_ptr as *const f64, 12),
+        valid_slice_span(meta_ptr as *const u64, 10),
+        valid_slice_span(out_routes_ptr as *const u8, max_windows),
+        valid_slice_span(out_modalities_ptr as *const u8, max_windows),
+        valid_slice_span(out_law_flags_ptr as *const u8, max_windows),
+        valid_slice_span(out_residuals_ptr as *const f64, max_windows),
+        valid_slice_span(out_surprises_ptr as *const f64, max_windows),
+        valid_slice_span(out_last_digest32 as *const u8, 32),
+        valid_slice_span(out_windows_written as *const usize, 1),
+    )
+    else {
+        return -1;
+    };
+
+    let mut_spans = [
+        (fa, fb),
+        (sa, sb),
+        (ca, cb),
+        (ma, mb),
+        (ra, rb),
+        (moa, mob),
+        (la, lb),
+        (rea, reb),
+        (sua, sub),
+        (dga, dgb),
+        (wa, wb),
+    ];
+    for (i, &(x0, x1)) in mut_spans.iter().enumerate() {
+        if ranges_overlap(x0, x1, da, db) {
+            return -1;
+        }
+        for &(y0, y1) in &mut_spans[i + 1..] {
+            if ranges_overlap(x0, x1, y0, y1) {
+                return -1;
+            }
+        }
+    }
+
+    let cfg_slice = slice::from_raw_parts_mut(cfg_state_ptr, 12);
+    let mut cfg = [0.0f64; 12];
+    cfg.copy_from_slice(cfg_slice);
+    if !validate_stream_cfg(&cfg) {
+        return -2;
+    }
+
+    let fast = slice::from_raw_parts_mut(fast_ptr, dim);
+    let slow = slice::from_raw_parts_mut(slow_ptr, dim);
+    let meta = slice::from_raw_parts_mut(meta_ptr, 10);
+    if meta[0] > 0 && (fast.iter().any(|v| !v.is_finite()) || slow.iter().any(|v| !v.is_finite())) {
+        return -2;
+    }
+
+    if data_len == 0 {
+        *out_windows_written = 0;
+        return 0;
+    }
+
+    let n_windows = data_len.div_ceil(window_size);
+    if n_windows > max_windows {
+        return -3;
+    }
+
+    let data = slice::from_raw_parts(data_ptr, data_len);
+    let out_routes = slice::from_raw_parts_mut(out_routes_ptr, max_windows);
+    let out_mods = slice::from_raw_parts_mut(out_modalities_ptr, max_windows);
+    let out_laws = slice::from_raw_parts_mut(out_law_flags_ptr, max_windows);
+    let out_res = slice::from_raw_parts_mut(out_residuals_ptr, max_windows);
+    let out_surp = slice::from_raw_parts_mut(out_surprises_ptr, max_windows);
+
+    let mut feats = [0.0f64; STREAM_FEATURE_COUNT];
+    let mut latent = [0.0f64; STREAM_MAX_DIM];
+    let mut seq = meta[0];
+    let mut stable_steps = meta[1];
+    let mut total_bytes = meta[2];
+    let mut routine_cnt = meta[3];
+    let mut inspect_cnt = meta[4];
+    let mut novel_cnt = meta[5];
+    let mut warmup_cnt = meta[6];
+    let mut law_hits = meta[7];
+    let mut prev_key = meta[8];
+    let mut prev_delta = meta[9];
+
+    let mut last_slice: &[u8] = &[];
+    for w_idx in 0..n_windows {
+        let start = w_idx * window_size;
+        let end = core::cmp::min(start + window_size, data_len);
+        let win = &data[start..end];
+        last_slice = win;
+
+        let (modality, w_key) = classify_and_extract_window(win, &mut feats);
+        project_features_to_latent(&feats, dim, &mut latent[..dim]);
+        let (route, residual, ratio) = step_active_observer_inplace(
+            &latent[..dim],
+            dim,
+            fast,
+            slow,
+            &mut cfg,
+            &mut seq,
+            &mut stable_steps,
+        );
+
+        let law_flag = if seq <= 1 {
+            LAW_NONE
+        } else if w_key == prev_key {
+            LAW_REPEAT
+        } else {
+            let d = w_key.wrapping_sub(prev_key);
+            if seq >= 3 && d == prev_delta && d != 0 {
+                LAW_STRIDE
+            } else if route == ROUTE_ROUTINE && (0.0..0.05).contains(&residual) {
+                LAW_STATIONARY
+            } else {
+                LAW_NONE
+            }
+        };
+        if seq >= 2 {
+            prev_delta = w_key.wrapping_sub(prev_key);
+        }
+        prev_key = w_key;
+        if law_flag != LAW_NONE {
+            law_hits = law_hits.saturating_add(1);
+        }
+
+        total_bytes = total_bytes.saturating_add(win.len() as u64);
+        match route {
+            ROUTE_WARMUP => warmup_cnt = warmup_cnt.saturating_add(1),
+            ROUTE_ROUTINE => routine_cnt = routine_cnt.saturating_add(1),
+            ROUTE_INSPECT => inspect_cnt = inspect_cnt.saturating_add(1),
+            _ => novel_cnt = novel_cnt.saturating_add(1),
+        }
+
+        out_routes[w_idx] = route;
+        out_mods[w_idx] = modality;
+        out_laws[w_idx] = law_flag;
+        out_res[w_idx] = residual;
+        out_surp[w_idx] = ratio;
+    }
+
+    cfg_slice.copy_from_slice(&cfg);
+    meta[0] = seq;
+    meta[1] = stable_steps;
+    meta[2] = total_bytes;
+    meta[3] = routine_cnt;
+    meta[4] = inspect_cnt;
+    meta[5] = novel_cnt;
+    meta[6] = warmup_cnt;
+    meta[7] = law_hits;
+    meta[8] = prev_key;
+    meta[9] = prev_delta;
+
+    let last_dg = sha256_bytes(last_slice);
+    slice::from_raw_parts_mut(out_last_digest32, 32).copy_from_slice(&last_dg);
+    *out_windows_written = n_windows;
+    0
+}
+
+/// Native Rust batch execution of two-timescale `ActiveStreamObserver` over `[n_steps, dim]` f64 vectors.
+///
+/// # Safety
+///
+/// `vectors_ptr` must be valid for `n_steps * dim` readable `f64`s, `fast_ptr` and `slow_ptr` for
+/// `dim` writable `f64`s, `cfg_state_ptr` for 12 `f64`s, `meta_ptr` for 2 `u64`s, and per-step
+/// output arrays for `n_steps` writable elements without aliasing.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vl_active_observer_batch_f64(
+    vectors_ptr: *const f64,
+    n_steps: usize,
+    dim: usize,
+    fast_ptr: *mut f64,
+    slow_ptr: *mut f64,
+    cfg_state_ptr: *mut f64,
+    meta_ptr: *mut u64,
+    out_routes_ptr: *mut u8,
+    out_residuals_ptr: *mut f64,
+    out_surprises_ptr: *mut f64,
+) -> i32 {
+    if dim == 0 || dim > 4096 {
+        return -2;
+    }
+    let Some(total_elems) = n_steps.checked_mul(dim) else {
+        return -1;
+    };
+    let (
+        Some((va, vb)),
+        Some((fa, fb)),
+        Some((sa, sb)),
+        Some((ca, cb)),
+        Some((ma, mb)),
+        Some((ra, rb)),
+        Some((rea, reb)),
+        Some((sua, sub)),
+    ) = (
+        valid_slice_span(vectors_ptr, total_elems),
+        valid_slice_span(fast_ptr as *const f64, dim),
+        valid_slice_span(slow_ptr as *const f64, dim),
+        valid_slice_span(cfg_state_ptr as *const f64, 12),
+        valid_slice_span(meta_ptr as *const u64, 2),
+        valid_slice_span(out_routes_ptr as *const u8, n_steps),
+        valid_slice_span(out_residuals_ptr as *const f64, n_steps),
+        valid_slice_span(out_surprises_ptr as *const f64, n_steps),
+    )
+    else {
+        return -1;
+    };
+    let mut_spans = [
+        (fa, fb),
+        (sa, sb),
+        (ca, cb),
+        (ma, mb),
+        (ra, rb),
+        (rea, reb),
+        (sua, sub),
+    ];
+    for (i, &(x0, x1)) in mut_spans.iter().enumerate() {
+        if ranges_overlap(x0, x1, va, vb) {
+            return -1;
+        }
+        for &(y0, y1) in &mut_spans[i + 1..] {
+            if ranges_overlap(x0, x1, y0, y1) {
+                return -1;
+            }
+        }
+    }
+
+    let cfg_slice = slice::from_raw_parts_mut(cfg_state_ptr, 12);
+    let mut cfg = [0.0f64; 12];
+    cfg.copy_from_slice(cfg_slice);
+    if !validate_stream_cfg(&cfg) {
+        return -2;
+    }
+    let fast = slice::from_raw_parts_mut(fast_ptr, dim);
+    let slow = slice::from_raw_parts_mut(slow_ptr, dim);
+    let meta = slice::from_raw_parts_mut(meta_ptr, 2);
+    if meta[0] > 0 && (fast.iter().any(|v| !v.is_finite()) || slow.iter().any(|v| !v.is_finite())) {
+        return -2;
+    }
+    if n_steps == 0 {
+        return 0;
+    }
+    let vecs = slice::from_raw_parts(vectors_ptr, total_elems);
+    if vecs.iter().any(|v| !v.is_finite()) {
+        return -2;
+    }
+    let out_routes = slice::from_raw_parts_mut(out_routes_ptr, n_steps);
+    let out_res = slice::from_raw_parts_mut(out_residuals_ptr, n_steps);
+    let out_surp = slice::from_raw_parts_mut(out_surprises_ptr, n_steps);
+
+    let mut seq = meta[0];
+    let mut stable = meta[1];
+    for i in 0..n_steps {
+        let row = &vecs[i * dim..(i + 1) * dim];
+        let (rt, res, ratio) =
+            step_active_observer_inplace(row, dim, fast, slow, &mut cfg, &mut seq, &mut stable);
+        out_routes[i] = rt;
+        out_res[i] = res;
+        out_surp[i] = ratio;
+    }
+    cfg_slice.copy_from_slice(&cfg);
+    meta[0] = seq;
+    meta[1] = stable;
+    0
+}
+
+// ============================================================================
 // ============================================================================
 // 9. Ordered F32 Linear Accumulation Policy Kernel
 // ============================================================================
@@ -3077,5 +4203,329 @@ mod tests {
         assert_eq!(p[0], -1);
         assert_eq!(p[4], -1);
         assert_eq!(p[5], 0);
+    }
+
+    #[test]
+    fn test_vlkc_binary_capsule_all_four_substrates() {
+        // 1. Kind 1: lcg_mod (stride=2, origin=100, tick=140)
+        let mut cap_lcg = [0u8; 96];
+        cap_lcg[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap_lcg[4] = VLKC_VERSION;
+        cap_lcg[5] = VLKC_KIND_LCG_MOD;
+        cap_lcg[8..16].copy_from_slice(&100i64.to_le_bytes());
+        cap_lcg[16..24].copy_from_slice(&2u64.to_le_bytes());
+        cap_lcg[24..32].copy_from_slice(&140i64.to_le_bytes());
+        cap_lcg[64..72].copy_from_slice(&1103515245u64.to_le_bytes());
+        cap_lcg[72..80].copy_from_slice(&12345u64.to_le_bytes());
+        cap_lcg[80..88].copy_from_slice(&(1u64 << 31).to_le_bytes());
+        cap_lcg[88..96].copy_from_slice(&42u64.to_le_bytes());
+        let mut out_lcg = [0u8; 96];
+        let mut dg = [0u8; 32];
+        assert_eq!(
+            capsule_step_binary(&cap_lcg, 1000, &mut out_lcg, &mut dg),
+            96
+        );
+        assert_eq!(read_i64_le(&out_lcg, 24), 2140);
+        assert_eq!(
+            read_u64_le(&out_lcg, 88),
+            lcg_jump_monoid_u64(1103515245, 12345, 1u64 << 31, 42, 1000)
+        );
+        assert_eq!(dg, sha256_bytes(&out_lcg));
+        // Negative delta_steps refused for LCG
+        assert_eq!(capsule_step_binary(&cap_lcg, -1, &mut out_lcg, &mut dg), -3);
+        // Off-stride tick refused
+        cap_lcg[24..32].copy_from_slice(&141i64.to_le_bytes());
+        assert_eq!(capsule_step_binary(&cap_lcg, 1, &mut out_lcg, &mut dg), -2);
+
+        // 2. Kind 2: cubic_shear_u32 (forward + exact inverse)
+        let mut cap_sh = [0u8; 72];
+        cap_sh[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap_sh[4] = VLKC_VERSION;
+        cap_sh[5] = VLKC_KIND_CUBIC_SHEAR_U32;
+        cap_sh[16..24].copy_from_slice(&1u64.to_le_bytes());
+        cap_sh[64..68].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        cap_sh[68..72].copy_from_slice(&0x0007_0000u32.to_le_bytes());
+        let mut out_sh = [0u8; 72];
+        let mut back_sh = [0u8; 72];
+        assert_eq!(
+            capsule_step_binary(&cap_sh, 999_999, &mut out_sh, &mut dg),
+            72
+        );
+        assert_eq!(
+            capsule_step_binary(&out_sh, -999_999, &mut back_sh, &mut dg),
+            72
+        );
+        assert_eq!(back_sh, cap_sh);
+
+        // 3. Kind 3: affine_z32 (3x3 homogeneous: x' = x + y + 1, y' = y + 3, 1' = 1)
+        let dim = 3usize;
+        let len_z32 = 68 + 4 * dim + 4 * dim * dim;
+        let mut cap_z32 = vec![0u8; len_z32];
+        cap_z32[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap_z32[4] = VLKC_VERSION;
+        cap_z32[5] = VLKC_KIND_AFFINE_Z32;
+        cap_z32[16..24].copy_from_slice(&1u64.to_le_bytes());
+        cap_z32[64] = dim as u8;
+        let st = [5u32, 7u32, 1u32];
+        for (i, &v) in st.iter().enumerate() {
+            cap_z32[68 + 4 * i..68 + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mat = [1u32, 1, 1, 0, 1, 3, 0, 0, 1];
+        for (i, &v) in mat.iter().enumerate() {
+            cap_z32[68 + 12 + 4 * i..68 + 12 + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut out_z32 = vec![0u8; len_z32];
+        assert_eq!(
+            capsule_step_binary(&cap_z32, 100, &mut out_z32, &mut dg),
+            len_z32 as i32
+        );
+        let mut rx = 5u32;
+        let mut ry = 7u32;
+        for _ in 0..100 {
+            rx = rx.wrapping_add(ry).wrapping_add(1);
+            ry = ry.wrapping_add(3);
+        }
+        assert_eq!(read_u32_le(&out_z32, 68), rx);
+        assert_eq!(read_u32_le(&out_z32, 72), ry);
+        assert_eq!(read_u32_le(&out_z32, 76), 1);
+
+        // 4. Kind 4: gf2_affine (1 word = 64-bit xorshift32 embedded in low 32 bits)
+        let n_words = 1usize;
+        let len_gf2 = 68 + 8 + 8 + 8 * 64;
+        let mut cap_gf2 = vec![0u8; len_gf2];
+        cap_gf2[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap_gf2[4] = VLKC_VERSION;
+        cap_gf2[5] = VLKC_KIND_GF2_AFFINE;
+        cap_gf2[16..24].copy_from_slice(&1u64.to_le_bytes());
+        cap_gf2[64] = n_words as u8;
+        let x0 = 0xDEAD_BEEFu32;
+        cap_gf2[68..76].copy_from_slice(&(x0 as u64).to_le_bytes());
+        // Build xorshift32 column-major matrix
+        let xorshift32 = |mut v: u32| -> u32 {
+            v ^= v << 13;
+            v ^= v >> 17;
+            v ^= v << 5;
+            v
+        };
+        for j in 0..32usize {
+            let col = xorshift32(1u32 << j) as u64;
+            cap_gf2[84 + 8 * j..84 + 8 * j + 8].copy_from_slice(&col.to_le_bytes());
+        }
+        for j in 32..64usize {
+            let col = 1u64 << j;
+            cap_gf2[84 + 8 * j..84 + 8 * j + 8].copy_from_slice(&col.to_le_bytes());
+        }
+        let mut out_gf2 = vec![0u8; len_gf2];
+        assert_eq!(
+            capsule_step_binary(&cap_gf2, 1000, &mut out_gf2, &mut dg),
+            len_gf2 as i32
+        );
+        let mut expected = x0;
+        for _ in 0..1000 {
+            expected = xorshift32(expected);
+        }
+        assert_eq!(read_u64_le(&out_gf2, 68) as u32, expected);
+    }
+
+    #[test]
+    fn test_streaming_structural_vision_modality_novelty_and_laws() {
+        let dim = 64usize;
+        let win_sz = 128usize;
+        let mut fast = vec![0.0f64; dim];
+        let mut slow = vec![0.0f64; dim];
+        let mut cfg = [
+            0.8, 0.35, 0.02, 0.60, 0.95, 0.20, 0.05, 1e-3, 2.0, 4.0, 1.25, 1e-3,
+        ];
+        let mut meta = [0u64; 10];
+
+        // 8 repeated JSON windows followed by 1 sudden HTTP HTML shock window
+        let json_win = format!("{:<128}", "{\"price\":49,\"tier\":\"pro\",\"ok\":true}");
+        let http_win = format!(
+            "{:<128}",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body>Alert</body></html>"
+        );
+        let mut chunk = Vec::with_capacity(9 * win_sz);
+        for _ in 0..8 {
+            chunk.extend_from_slice(&json_win.as_bytes()[..win_sz]);
+        }
+        chunk.extend_from_slice(&http_win.as_bytes()[..win_sz]);
+
+        let mut routes = [0u8; 9];
+        let mut mods = [0u8; 9];
+        let mut laws = [0u8; 9];
+        let mut res = [0.0f64; 9];
+        let mut surp = [0.0f64; 9];
+        let mut last_dg = [0u8; 32];
+        let mut written = 0usize;
+
+        let rc = unsafe {
+            vl_stream_vision_scan(
+                chunk.as_ptr(),
+                chunk.len(),
+                win_sz,
+                dim,
+                fast.as_mut_ptr(),
+                slow.as_mut_ptr(),
+                cfg.as_mut_ptr(),
+                meta.as_mut_ptr(),
+                routes.as_mut_ptr(),
+                mods.as_mut_ptr(),
+                laws.as_mut_ptr(),
+                res.as_mut_ptr(),
+                surp.as_mut_ptr(),
+                last_dg.as_mut_ptr(),
+                9,
+                &mut written as *mut usize,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(written, 9);
+        assert_eq!(routes[0], ROUTE_WARMUP);
+        for i in 1..8 {
+            assert_eq!(routes[i], ROUTE_ROUTINE);
+            assert_eq!(mods[i], MODALITY_JSON);
+            assert_eq!(laws[i], LAW_REPEAT);
+        }
+        assert_eq!(mods[8], MODALITY_HTTP);
+        assert_eq!(routes[8], ROUTE_NOVEL);
+        assert_eq!(last_dg, sha256_bytes(&http_win.as_bytes()[..win_sz]));
+        assert_eq!(meta[0], 9);
+        assert_eq!(meta[2], (9 * win_sz) as u64);
+        assert_eq!(meta[7], 7); // 7 repeated JSON law hits
+
+        // Verify stride-law detection on binary counter windows
+        let mut bin_stream = Vec::with_capacity(6 * 16);
+        for k in 0..6u64 {
+            let mut w = [0u8; 16];
+            w[0..8].copy_from_slice(&(1000u64 + k * 37).to_le_bytes());
+            w[8..16].copy_from_slice(&[0xFF, 0x01, 0x02, 0x03, 0x00, 0x7F, 0x80, 0xFE]);
+            bin_stream.extend_from_slice(&w);
+        }
+        let mut fast2 = vec![0.0f64; 32];
+        let mut slow2 = vec![0.0f64; 32];
+        let mut cfg2 = [
+            0.8, 0.35, 0.02, 0.60, 0.95, 0.20, 0.05, 1e-3, 2.0, 4.0, 1.25, 1e-3,
+        ];
+        let mut meta2 = [0u64; 10];
+        let mut routes2 = [0u8; 6];
+        let mut mods2 = [0u8; 6];
+        let mut laws2 = [0u8; 6];
+        let mut res2 = [0.0f64; 6];
+        let mut surp2 = [0.0f64; 6];
+        let mut written2 = 0usize;
+        let rc2 = unsafe {
+            vl_stream_vision_scan(
+                bin_stream.as_ptr(),
+                bin_stream.len(),
+                16,
+                32,
+                fast2.as_mut_ptr(),
+                slow2.as_mut_ptr(),
+                cfg2.as_mut_ptr(),
+                meta2.as_mut_ptr(),
+                routes2.as_mut_ptr(),
+                mods2.as_mut_ptr(),
+                laws2.as_mut_ptr(),
+                res2.as_mut_ptr(),
+                surp2.as_mut_ptr(),
+                last_dg.as_mut_ptr(),
+                6,
+                &mut written2 as *mut usize,
+            )
+        };
+        assert_eq!(rc2, 0);
+        assert_eq!(written2, 6);
+        assert_eq!(laws2[2], LAW_STRIDE);
+        assert_eq!(laws2[5], LAW_STRIDE);
+
+        // NaN rejection in vl_active_observer_batch_f64
+        let bad_vecs = [1.0f64, f64::NAN, 0.0, 0.0];
+        let mut b_fast = [0.0f64; 2];
+        let mut b_slow = [0.0f64; 2];
+        let mut b_cfg = [
+            0.8, 0.35, 0.02, 0.60, 0.95, 0.20, 0.05, 1e-3, 2.0, 4.0, 1.25, 1e-3,
+        ];
+        let mut b_meta = [0u64; 2];
+        let mut b_routes = [0u8; 2];
+        let mut b_res = [0.0f64; 2];
+        let mut b_surp = [0.0f64; 2];
+        let rc_bad = unsafe {
+            vl_active_observer_batch_f64(
+                bad_vecs.as_ptr(),
+                2,
+                2,
+                b_fast.as_mut_ptr(),
+                b_slow.as_mut_ptr(),
+                b_cfg.as_mut_ptr(),
+                b_meta.as_mut_ptr(),
+                b_routes.as_mut_ptr(),
+                b_res.as_mut_ptr(),
+                b_surp.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc_bad, -2);
+    }
+
+    #[test]
+    fn test_stage9_hardening_flags_novelty_and_det_log() {
+        // 1. VLKC flags bit 0 (RV32 origin) MUST be refused on Kind 1 (lcg_mod) and Kind 2 (cubic_shear)
+        let mut cap_lcg = [0u8; 96];
+        cap_lcg[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap_lcg[4] = VLKC_VERSION;
+        cap_lcg[5] = VLKC_KIND_LCG_MOD;
+        cap_lcg[6..8].copy_from_slice(&1u16.to_le_bytes());
+        cap_lcg[16..24].copy_from_slice(&1u64.to_le_bytes());
+        cap_lcg[80..88].copy_from_slice(&97u64.to_le_bytes());
+        let mut out = [0u8; 96];
+        let mut dg = [0u8; 32];
+        assert_eq!(capsule_step_binary(&cap_lcg, 1, &mut out, &mut dg), -2);
+
+        let mut cap_sh = [0u8; 72];
+        cap_sh[0..4].copy_from_slice(&VLKC_MAGIC);
+        cap_sh[4] = VLKC_VERSION;
+        cap_sh[5] = VLKC_KIND_CUBIC_SHEAR_U32;
+        cap_sh[6..8].copy_from_slice(&1u16.to_le_bytes());
+        cap_sh[16..24].copy_from_slice(&1u64.to_le_bytes());
+        let mut out_sh = [0u8; 72];
+        assert_eq!(capsule_step_binary(&cap_sh, 1, &mut out_sh, &mut dg), -2);
+
+        // 2. novelty_ratio <= 1.0 MUST be refused in validate_stream_cfg / vl_active_observer_batch_f64
+        let mut bad_cfg = [
+            0.8, 0.35, 0.02, 0.60, 0.95, 0.20, 0.05, 1e-3, 0.5, 1.0, 0.2, 1e-3,
+        ];
+        assert!(!validate_stream_cfg(&bad_cfg));
+        bad_cfg[9] = 0.8;
+        assert!(!validate_stream_cfg(&bad_cfg));
+        let vecs = [0.0f64, 0.0, 1e-3, 1e-3];
+        let mut b_fast = [0.0f64; 2];
+        let mut b_slow = [0.0f64; 2];
+        let mut b_meta = [0u64; 2];
+        let mut b_routes = [0u8; 2];
+        let mut b_res = [0.0f64; 2];
+        let mut b_surp = [0.0f64; 2];
+        bad_cfg[9] = 1.0;
+        let rc_nov = unsafe {
+            vl_active_observer_batch_f64(
+                vecs.as_ptr(),
+                2,
+                2,
+                b_fast.as_mut_ptr(),
+                b_slow.as_mut_ptr(),
+                bad_cfg.as_mut_ptr(),
+                b_meta.as_mut_ptr(),
+                b_routes.as_mut_ptr(),
+                b_res.as_mut_ptr(),
+                b_surp.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc_nov, -2);
+
+        // 3. Deterministic pure-IEEE-754 det_log2_f64 & det_ln1p_f64 accuracy (< 2e-15)
+        for &p in &[1e-310_f64, 1e-9, 1.0 / 512.0, 0.125, 0.5, 0.75, 1.0] {
+            assert!((det_log2_f64(p) - p.log2()).abs() < 2e-15);
+        }
+        for &x in &[0.0_f64, 1e-15, 1e-6, 0.1, 0.3999, 0.4, 1.0, 512.0, 1e6] {
+            assert!((det_ln1p_f64(x) - x.ln_1p()).abs() < 2e-15);
+        }
     }
 }

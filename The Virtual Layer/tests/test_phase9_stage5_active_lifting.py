@@ -14,6 +14,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+from typing import Any
 
 import numpy as np
 import pytest
@@ -51,7 +52,7 @@ from adapters.intelligence.weight_store import (
     realize_mhc_residual,
     realize_shortconv_step,
 )
-from vl.authority import EffectLedger, ReceiverHypervisor
+from vl.authority import AuthorityRefusedError, EffectLedger, ReceiverHypervisor
 from vl.canonical import sha256_hex
 from vl.daemon import VLDaemonClient, VLDaemonHTTPServer, VLDaemonRuntime
 from vl.ground import NavigationCostVector
@@ -239,14 +240,13 @@ def test_causal_model_state_v2_cas_lineage_and_corruption_refusal(tmp_path: Path
     raw_file[-1] ^= 0xFF
     page_path.write_bytes(bytes(raw_file))
     ps._lru.clear()
-    with pytest.raises(Exception):  # AuthorityRefusedError / ModelStateRefusedError
+    with pytest.raises((AuthorityRefusedError, ModelStateRefusedError)):
         journal.restore(dg1)
 
 
 def test_causal_model_state_range_reads_and_streaming_never_materialize_full_tensor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import vl.perception as perception_module
     from vl.authority import PAGE_SIZE_BYTES
 
     page_space = DiskPageSpace(tmp_path / "large-causal-pages", max_cache_pages=0)
@@ -275,29 +275,40 @@ def test_causal_model_state_range_reads_and_streaming_never_materialize_full_ten
     snapshot_digest = journal.put_snapshot(snapshot, expected_head_digest=None)
     restored = journal.restore(snapshot_digest)
 
-    # Any regression to the former join-all-pages helper must fail this test.
-    def refuse_full_materialization(*_args, **_kwargs):
-        raise AssertionError("bounded state access attempted full-blob materialization")
+    # Observe the page verifier directly: bounded reads may touch only the
+    # intersecting pages, while streaming and full verification visit each page
+    # incrementally without joining the complete tensor into one byte string.
+    fetched_pages: list[int] = []
+    original_fetch = restored._fetch_verified_page
 
-    monkeypatch.setattr(perception_module, "_pagespace_get_blob", refuse_full_materialization)
+    def track_verified_page(ref, page_idx, page_count):
+        fetched_pages.append(page_idx)
+        return original_fetch(ref, page_idx, page_count)
+
+    monkeypatch.setattr(restored, "_fetch_verified_page", track_verified_page)
 
     offset = PAGE_SIZE_BYTES * 47 + 401
     length = PAGE_SIZE_BYTES * 3 + 17
     page_space.disk_reads = 0
     actual = restored.read_tensor_range("layer0.recurrent.large", offset, length)
     assert actual == raw[offset : offset + length]
+    assert fetched_pages == [47, 48, 49, 50]
     assert page_space.disk_reads == 4  # only the four intersecting pages were touched
 
+    fetched_pages.clear()
     page_space.disk_reads = 0
     chunks = list(restored.iter_tensor_chunks("layer0.recurrent.large", chunk_size=8191))
     assert b"".join(chunks) == raw
     assert chunks and max(map(len, chunks)) <= 8191
     assert all(len(chunk) == 8191 for chunk in chunks[:-1])
+    assert fetched_pages == list(range(len(tensor.page_digests)))
     assert page_space.disk_reads == len(tensor.page_digests)
 
-    # Full verification is still available, but now hashes incrementally.
+    # Full verification is still available, but hashes incrementally.
+    fetched_pages.clear()
     page_space.disk_reads = 0
     assert restored.verify_tensor("layer0.recurrent.large") == tensor.content_sha256
+    assert fetched_pages == list(range(len(tensor.page_digests)))
     assert page_space.disk_reads == len(tensor.page_digests)
 
 
@@ -306,9 +317,9 @@ def test_causal_model_state_page_manifest_rejects_missing_or_extra_pages() -> No
     from vl.authority import PageSpace
 
     tensor = ModelStateTensorRef.from_bytes("empty", "U8", (0,), b"", PageSpace())
-    with pytest.raises(ModelStateRefusedError, match="page manifest"):
+    with pytest.raises(ModelStateRefusedError, match="page_digests"):
         replace(tensor, page_digests=())
-    with pytest.raises(ModelStateRefusedError, match="page manifest"):
+    with pytest.raises(ModelStateRefusedError, match="page_digests"):
         replace(tensor, page_digests=tensor.page_digests * 2)
 
 
@@ -1258,12 +1269,14 @@ def test_phase9_lifter_soundness_security_bypasses_and_pool_student_inference(tm
     assert CUDA_BRIDGE.vram_usage_bytes() == 0
 
     # 7. Daemon bounds validation on observe_raw & inspect_model
+    from vl.ir import VLRouterError
+
     rt = VLDaemonRuntime(tmp_path / "bounds_rt")
-    with pytest.raises(Exception):
+    with pytest.raises(VLRouterError):
         rt.observe_raw({"text": "hi", "dimension": 100_000})
-    with pytest.raises(Exception):
+    with pytest.raises(VLRouterError):
         rt.inspect_model({"config": {"model_type": "llama"}, "vram_gb": -2.0})
-    with pytest.raises(Exception):
+    with pytest.raises(VLRouterError):
         rt.inspect_model({"config": {"model_type": "llama"}, "tensor_names": "not_a_list"})
 
 
@@ -1327,3 +1340,610 @@ def test_phase9_streaming_engine_4bit_vram_pool_active_observer_and_fused_3d_moe
         finally:
             mem.close()
     assert CUDA_BRIDGE.vram_usage_bytes() == 0
+
+
+# ============================================================================
+# 8. Cross-Axis Additivity Soundness, O(length) Bounded CAS Reads, Strict LF
+#    Framing, 2026 Hybrid Engine Snapshot/Resume, & Cross-Language Auditors
+# ============================================================================
+
+
+def test_tier3_lifter_cross_axis_additivity_bilinear_and_homogeneous_soundness() -> None:
+    # Attack A: Bilinear teacher f(x1, x2) = (x1, x2 + x1*x2) is linear on EACH axis separately!
+    # Axis-only scaling witnesses (2, 0) and (0, 2) MUST NOT allow Tier 3 to spoof (1, 1)!
+    def bilinear_teacher(x: np.ndarray) -> np.ndarray:
+        return np.array([x[0], x[1] + x[0] * x[1]], dtype=np.float32)
+
+    lifter = VirtualLayerModelLifter(model_id="bilinear-adversary", intention_id="additivity")
+    # Build orthonormal basis {e0, e1}
+    _, r0 = lifter.eval_vector(np.array([1.0, 0.0], dtype=np.float32), bilinear_teacher, allow_tier0_pin=False)
+    _, r1 = lifter.eval_vector(np.array([0.0, 1.0], dtype=np.float32), bilinear_teacher, allow_tier0_pin=False)
+    assert r0.tier_used == 4 and r1.tier_used == 4
+
+    # Axis-only homogeneity witnesses mark individual dims 0 and 1 verified, but ZERO pairs!
+    _, rw0 = lifter.eval_vector(np.array([2.0, 0.0], dtype=np.float32), bilinear_teacher, allow_tier0_pin=False)
+    _, rw1 = lifter.eval_vector(np.array([0.0, 2.0], dtype=np.float32), bilinear_teacher, allow_tier0_pin=False)
+    assert rw0.tier_used == 4 and rw1.tier_used == 4
+    summary = lifter.summary()
+    assert summary["verified_basis_dims"] == [0, 1]
+    assert summary["verified_basis_pairs"] == []
+
+    # Cross-term query e0 + e1 = (1, 1): MUST invoke teacher and refuse permanently!
+    y_cross, r_cross = lifter.eval_vector(
+        np.array([1.0, 1.0], dtype=np.float32), bilinear_teacher, allow_tier0_pin=False
+    )
+    assert r_cross.tier_used == 4
+    assert r_cross.lifted is False
+    assert r_cross.teacher_called is True
+    assert r_cross.refusal_reason == "LIFT_REFUSED_NONLINEAR_SUBSPACE"
+    assert np.allclose(y_cross, np.array([1.0, 2.0], dtype=np.float32), atol=1e-6)
+    assert lifter.summary()["subspace_linearity_refused"] is True
+    assert lifter.summary()["verified_basis_dims"] == []
+    assert lifter.summary()["verified_basis_pairs"] == []
+
+    # Attack B: Positively 1-homogeneous nonlinear teacher f(x1, x2) = (x1, sqrt(x1^2 + x2^2))
+    # on non-orthogonal basis b0=(1,0), b1=(1,1): scaling 2*b1=(2,2) MUST NOT certify pair (0,1) or dim 1!
+    def norm_teacher(x: np.ndarray) -> np.ndarray:
+        return np.array([x[0], float(np.hypot(x[0], x[1]))], dtype=np.float32)
+
+    lifter_h = VirtualLayerModelLifter(model_id="homog-adversary", intention_id="additivity")
+    lifter_h.eval_vector(np.array([1.0, 0.0], dtype=np.float32), norm_teacher, allow_tier0_pin=False)
+    lifter_h.eval_vector(np.array([1.0, 1.0], dtype=np.float32), norm_teacher, allow_tier0_pin=False)
+    _, r_ray = lifter_h.eval_vector(np.array([2.0, 2.0], dtype=np.float32), norm_teacher, allow_tier0_pin=False)
+    assert r_ray.tier_used == 4 and r_ray.refusal_reason == "BASIS_RAY_MULTIPLE_NOT_ADDITIVITY_WITNESS"
+    assert lifter_h.summary()["verified_basis_pairs"] == []
+    y_axis1, r_axis1 = lifter_h.eval_vector(np.array([0.0, 2.0], dtype=np.float32), norm_teacher, allow_tier0_pin=False)
+    assert r_axis1.tier_used == 4 and r_axis1.refusal_reason == "LIFT_REFUSED_NONLINEAR_SUBSPACE"
+    assert np.allclose(y_axis1, np.array([0.0, 2.0], dtype=np.float32), atol=1e-6)
+
+    # Positive Control: Genuine linear teacher DOES lift at Tier 3 once pair (0, 1) is jointly witnessed!
+    mat = np.array([[2.0, -1.0], [0.5, 3.0]], dtype=np.float64)
+    calls = {"n": 0}
+
+    def true_linear(x: np.ndarray) -> np.ndarray:
+        calls["n"] += 1
+        return (mat @ x.astype(np.float64)).astype(np.float32)
+
+    lifter_ok = VirtualLayerModelLifter(model_id="true-lin", intention_id="additivity")
+    lifter_ok.eval_vector(np.array([1.0, 0.0], dtype=np.float32), true_linear, allow_tier0_pin=False)
+    lifter_ok.eval_vector(np.array([0.0, 1.0], dtype=np.float32), true_linear, allow_tier0_pin=False)
+    lifter_ok.eval_vector(np.array([2.0, 0.0], dtype=np.float32), true_linear, allow_tier0_pin=False)
+    lifter_ok.eval_vector(np.array([0.0, 2.0], dtype=np.float32), true_linear, allow_tier0_pin=False)
+    # First cross-axis query calibrates pair (0, 1)
+    _, r_pair = lifter_ok.eval_vector(np.array([1.0, 1.0], dtype=np.float32), true_linear, allow_tier0_pin=False)
+    assert r_pair.tier_used == 4 and r_pair.refusal_reason == "LINEARITY_WITNESS_CALIBRATION"
+    assert lifter_ok.summary()["verified_basis_pairs"] == [[0, 1]]
+    # Subsequent cross-axis queries lift at Tier 3 with 0 teacher calls!
+    calls_before = calls["n"]
+    y_lift, r_lift = lifter_ok.eval_vector(np.array([3.0, -2.0], dtype=np.float32), true_linear, allow_tier0_pin=False)
+    assert r_lift.tier_used == 3 and r_lift.lifted is True and r_lift.teacher_called is False
+    assert calls["n"] == calls_before
+    assert np.allclose(y_lift, mat @ np.array([3.0, -2.0], dtype=np.float64), atol=1e-5)
+
+
+def test_bounded_cas_o_length_page_reads_streaming_integrity_and_strict_lf_journal(tmp_path: Path) -> None:
+    from vl.authority import PageSpace
+
+    class CountingPageSpace(PageSpace):
+        def __init__(self) -> None:
+            super().__init__()
+            self.get_page_calls: int = 0
+
+        def get_page(self, page_digest: str, *, expected_digest: str | None = None) -> bytes:
+            self.get_page_calls += 1
+            return super().get_page(page_digest, expected_digest=expected_digest)
+
+    cps = CountingPageSpace()
+    # 15 pages: 14 full 4096-byte pages + 512-byte tail = 57,856 bytes (14,464 float32s)
+    payload = bytes((i * 131 + 17) % 256 for i in range(14 * 4096 + 512))
+    t_big = ModelStateTensorRef.from_bytes("layer0.kv.big", "U8", (len(payload),), payload, cps)
+    assert len(t_big.page_digests) == 15
+
+    ground_dg = ModelGroundContract("m/big", "r1", {"k": 1}, {"t": {"n": len(payload)}}).ground_digest
+    snap = ModelStateSnapshotV2(
+        model_ground_digest=ground_dg,
+        sequence_id="seq-big",
+        state_kind="kv-cache",
+        position=0,
+        input_prefix_digest=sha256_hex(b"p0"),
+        realizer_id="vl.test.v2",
+        tensors=(t_big,),
+        parent_snapshot_digest=None,
+        runtime_cursor={"step": 0},
+    )
+    j = CausalModelStateJournal(cps)
+    dg = j.put_snapshot(snap, expected_head_digest=None)
+    restored = j.restore(dg, verify=False)
+
+    # 1. Single-page 128-byte read inside page 7 -> MUST fetch ONLY 1 page (NOT all 15)!
+    cps.get_page_calls = 0
+    off_mid = 7 * 4096 + 100
+    chunk_mid = restored.read_tensor_range("layer0.kv.big", off_mid, 128)
+    assert chunk_mid == payload[off_mid : off_mid + 128]
+    assert cps.get_page_calls == 1
+
+    # 2. Boundary-crossing 128-byte read across pages 3 & 4 -> MUST fetch ONLY 2 pages!
+    cps.get_page_calls = 0
+    off_cross = 4 * 4096 - 64
+    chunk_cross = restored.read_tensor_range("layer0.kv.big", off_cross, 128)
+    assert chunk_cross == payload[off_cross : off_cross + 128]
+    assert cps.get_page_calls == 2
+
+    # 3. Zero-length read fetches 0 pages; tail-page read fetches 1 page!
+    cps.get_page_calls = 0
+    assert restored.read_tensor_range("layer0.kv.big", 100, 0) == b""
+    assert cps.get_page_calls == 0
+    tail_off = 14 * 4096 + 200
+    assert restored.read_tensor_range("layer0.kv.big", tail_off, 100) == payload[tail_off : tail_off + 100]
+    assert cps.get_page_calls == 1
+
+    # 4. Streaming iter_tensor_chunks parity + forged content_sha256 tamper refusal
+    cps.get_page_calls = 0
+    streamed = b"".join(restored.iter_tensor_chunks("layer0.kv.big", chunk_size=1000))
+    assert streamed == payload
+    assert cps.get_page_calls == 15
+
+    # Construct a snapshot handle with mismatched content_sha256 -> streaming MUST fail closed!
+    bad_ref = ModelStateTensorRef(
+        name="layer0.kv.big",
+        dtype="U8",
+        shape=(len(payload),),
+        byte_length=len(payload),
+        content_sha256="0" * 64,
+        page_digests=t_big.page_digests,
+    )
+    bad_snap = ModelStateSnapshotV2(
+        model_ground_digest=ground_dg,
+        sequence_id="seq-bad",
+        state_kind="kv-cache",
+        position=0,
+        input_prefix_digest=sha256_hex(b"p0"),
+        realizer_id="vl.test.v2",
+        tensors=(bad_ref,),
+        parent_snapshot_digest=None,
+        runtime_cursor={"step": 0},
+    )
+    from vl.perception import RestoredModelState
+
+    bad_restored = RestoredModelState(bad_snap, cps)
+    with pytest.raises(ModelStateRefusedError):
+        _ = b"".join(bad_restored.iter_tensor_chunks("layer0.kv.big", chunk_size=4096))
+
+    # 5. Strict ASCII LF JSONL framing in CausalModelStateJournal: CRLF, blank line, and truncation MUST fail closed!
+    ps_d = DiskPageSpace(tmp_path / "strict_lf_ps")
+    j_file = tmp_path / "strict_lf.jsonl"
+    jd = CausalModelStateJournal(ps_d, journal_path=j_file)
+    t_small = ModelStateTensorRef.from_bytes("t", "F32", (2,), np.array([1.0, 2.0], dtype=np.float32).tobytes(), ps_d)
+    s_small = ModelStateSnapshotV2(ground_dg, "seq-lf", "recurrent", 0, sha256_hex(b"p"), "r", (t_small,), None, {"k": 0})
+    jd.put_snapshot(s_small, expected_head_digest=None)
+    orig_bytes = j_file.read_bytes()
+    assert orig_bytes.endswith(b"\n") and b"\r" not in orig_bytes
+
+    # CRLF injection refused
+    j_file.write_bytes(orig_bytes[:-1] + b"\r\n")
+    with pytest.raises(ModelStateRefusedError):
+        CausalModelStateJournal(DiskPageSpace(tmp_path / "strict_lf_ps"), journal_path=j_file)
+
+    # Blank line injection refused
+    j_file.write_bytes(orig_bytes + b"\n")
+    with pytest.raises(ModelStateRefusedError):
+        CausalModelStateJournal(DiskPageSpace(tmp_path / "strict_lf_ps"), journal_path=j_file)
+
+    # Missing trailing LF (truncation) refused
+    j_file.write_bytes(orig_bytes[:-1])
+    with pytest.raises(ModelStateRefusedError):
+        CausalModelStateJournal(DiskPageSpace(tmp_path / "strict_lf_ps"), journal_path=j_file)
+
+
+def test_streaming_engine_hybrid_2026_providers_and_causal_state_resume_parity(tmp_path: Path) -> None:
+    from adapters.intelligence.inference import StreamingTransformerEngine
+
+    rng = np.random.default_rng(2028)
+    d, h, kv_h, inter, vocab = 16, 4, 2, 24, 32
+    mhc_s = 4
+
+    # 1. Synthetic 4-layer Hybrid Checkpoint: Layer 0=GDN (with conv1d), Layer 1=ShortConv,
+    #    Layer 2=MLA (compressed KV latent + RoPE), Layer 3=GQA — ALL with mHC Birkhoff residuals
+    #    AND mixed wire codecs (F32 + FP8 F8_E4M3 with _scale_inv + UE8M0 + NVFP4 U8 packed)!
+    cfg_hybrid = {
+        "head_dim": d // h,
+        "hidden_size": d,
+        "intermediate_size": inter,
+        "kv_lora_rank": 8,
+        "layer_types": ["linear_attention", "shortconv", "mla", "full_attention"],
+        "mhc_streams": mhc_s,
+        "model_type": "vl_hybrid_2026",
+        "num_attention_heads": h,
+        "num_hidden_layers": 4,
+        "num_key_value_heads": kv_h,
+        "qk_nope_head_dim": 2,
+        "qk_rope_head_dim": 2,
+        "quantization_config": {"quant_method": "fp8", "weight_block_size": [8, 8]},
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": False,
+        "use_mhc": True,
+        "v_head_dim": 4,
+        "vocab_size": vocab,
+    }
+
+    raw_blobs: dict[str, tuple[str, list[int], bytes]] = {}
+
+    def _add_f32(name: str, arr: np.ndarray) -> None:
+        a = np.ascontiguousarray(arr, dtype=np.float32)
+        raw_blobs[name] = ("F32", list(a.shape), a.tobytes())
+
+    def _add_fp8_scale_inv(name: str, shape: tuple[int, int], scale_val: float = 0.08) -> None:
+        # Encode random OCP FP8 values from safe finite codes (avoiding 0x7F/0xFF NaN!)
+        codes = rng.choice(np.array([0x30, 0x34, 0x38, 0x3C, 0xB0, 0xB4, 0xB8, 0xBC], dtype=np.uint8), size=shape)
+        raw_blobs[name] = ("F8_E4M3", list(shape), codes.tobytes())
+        br = (shape[0] + 7) // 8
+        bc = (shape[1] + 7) // 8
+        sc = np.full((br, bc), scale_val, dtype=np.float32)
+        raw_blobs[f"{name}_scale_inv"] = ("F32", [br, bc], sc.tobytes())
+
+    _add_f32("model.embed_tokens.weight", rng.standard_normal((vocab, d)) * 0.2)
+    _add_f32("model.norm.weight", np.ones(d, dtype=np.float32))
+    _add_f32("lm_head.weight", rng.standard_normal((vocab, d)) * 0.25)
+
+    for l_idx, lt in enumerate(cfg_hybrid["layer_types"]):
+        pfx = f"model.layers.{l_idx}"
+        _add_f32(f"{pfx}.input_layernorm.weight", np.ones(d, dtype=np.float32))
+        _add_f32(f"{pfx}.post_attention_layernorm.weight", np.ones(d, dtype=np.float32))
+        _add_fp8_scale_inv(f"{pfx}.mlp.gate_proj.weight", (inter, d))
+        _add_f32(f"{pfx}.mlp.up_proj.weight", rng.standard_normal((inter, d)) * 0.12)
+        _add_f32(f"{pfx}.mlp.down_proj.weight", rng.standard_normal((d, inter)) * 0.12)
+        for br_name in ("mhc_attn", "mhc_ffn"):
+            _add_f32(f"{pfx}.{br_name}.h_pre", rng.standard_normal(mhc_s) * 0.2)
+            _add_f32(f"{pfx}.{br_name}.h_post", rng.standard_normal(mhc_s) * 0.2)
+            _add_f32(f"{pfx}.{br_name}.h_res_logits", np.eye(mhc_s) * 2.0 + rng.standard_normal((mhc_s, mhc_s)) * 0.1)
+
+        if lt == "linear_attention":
+            _add_f32(f"{pfx}.linear_attn.q_proj.weight", rng.standard_normal((d, d)) * 0.15)
+            _add_f32(f"{pfx}.linear_attn.k_proj.weight", rng.standard_normal((d, d)) * 0.15)
+            _add_f32(f"{pfx}.linear_attn.v_proj.weight", rng.standard_normal((d, d)) * 0.15)
+            _add_f32(f"{pfx}.linear_attn.a_proj.weight", rng.standard_normal((h, d)) * 0.15)
+            _add_f32(f"{pfx}.linear_attn.b_proj.weight", rng.standard_normal((h, d)) * 0.15)
+            _add_f32(f"{pfx}.linear_attn.g_proj.weight", rng.standard_normal((d, d)) * 0.15)
+            _add_f32(f"{pfx}.linear_attn.o_proj.weight", rng.standard_normal((d, d)) * 0.15)
+            _add_f32(f"{pfx}.linear_attn.conv1d.weight", rng.standard_normal((3 * d, 4)) * 0.1)
+        elif lt == "shortconv":
+            _add_f32(f"{pfx}.conv.in_proj.weight", rng.standard_normal((3 * d, d)) * 0.12)
+            _add_f32(f"{pfx}.conv.conv.weight", rng.standard_normal((d, 4)) * 0.15)
+            _add_f32(f"{pfx}.conv.out_proj.weight", rng.standard_normal((d, d)) * 0.12)
+        elif lt == "mla":
+            _add_f32(f"{pfx}.self_attn.q_a_proj.weight", rng.standard_normal((8, d)) * 0.15)
+            _add_f32(f"{pfx}.self_attn.q_a_layernorm.weight", np.ones(8, dtype=np.float32))
+            _add_f32(f"{pfx}.self_attn.q_b_proj.weight", rng.standard_normal((h * 4, 8)) * 0.15)
+            _add_f32(f"{pfx}.self_attn.kv_a_proj_with_mqa.weight", rng.standard_normal((8 + 2, d)) * 0.15)
+            _add_f32(f"{pfx}.self_attn.kv_a_layernorm.weight", np.ones(8, dtype=np.float32))
+            _add_f32(f"{pfx}.self_attn.kv_b_proj.weight", rng.standard_normal((h * (2 + 4), 8)) * 0.15)
+            _add_f32(f"{pfx}.self_attn.o_proj.weight", rng.standard_normal((d, h * 4)) * 0.15)
+        else:
+            _add_fp8_scale_inv(f"{pfx}.self_attn.q_proj.weight", (d, d))
+            _add_f32(f"{pfx}.self_attn.k_proj.weight", rng.standard_normal(((d // h) * kv_h, d)) * 0.15)
+            _add_f32(f"{pfx}.self_attn.v_proj.weight", rng.standard_normal(((d // h) * kv_h, d)) * 0.15)
+            _add_f32(f"{pfx}.self_attn.o_proj.weight", rng.standard_normal((d, d)) * 0.15)
+
+    # Pack mixed-dtype safetensors shard manually
+    hdr_map: dict[str, Any] = {}
+    body_parts: list[bytes] = []
+    cur_off = 0
+    for name, (dt, shp, bts) in raw_blobs.items():
+        hdr_map[name] = {"dtype": dt, "shape": shp, "data_offsets": [cur_off, cur_off + len(bts)]}
+        body_parts.append(bts)
+        cur_off += len(bts)
+    hdr_bytes = json.dumps(hdr_map, separators=(",", ":")).encode("utf-8")
+    shard_hybrid = struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + b"".join(body_parts)
+    cfg_hybrid_bytes = json.dumps(cfg_hybrid).encode("utf-8")
+
+    def _make_hybrid_provider() -> UniversalHttpWeightProvider:
+        mem_h = ShardedSafetensorsRangeMemory(
+            "mock/hybrid-gdn-sc-mla-gqa-mhc-fp8",
+            file_fetcher=lambda f: cfg_hybrid_bytes if f == "config.json" else (_ for _ in ()).throw(FileNotFoundError(f)),
+            shard_range_fetcher=lambda _s, lo, hi: (shard_hybrid[lo:hi], len(shard_hybrid)),
+        )
+        return UniversalHttpWeightProvider(mem_h)
+
+    # Full 6-token uninterrupted reference run
+    prov_ref = _make_hybrid_provider()
+    try:
+        with StreamingTransformerEngine(prov_ref, use_cuda=False) as eng_ref:
+            assert eng_ref.layer_types == ["gdn", "shortconv", "mla", "gqa"]
+            assert eng_ref.use_mhc is True
+            res_full = eng_ref.generate_dense("hybrid", max_new_tokens=6, adaptive_precision=False)
+    finally:
+        prov_ref.close()
+
+    # Split run: 3 tokens -> persist CausalModelStateJournal to DiskPageSpace -> destroy engine -> recreate -> resume 3 tokens!
+    ps_dir = tmp_path / "hybrid_state_ps"
+    j_path = tmp_path / "hybrid_state_journal.jsonl"
+    prov1 = _make_hybrid_provider()
+    try:
+        j1 = CausalModelStateJournal(DiskPageSpace(ps_dir), journal_path=j_path)
+        with StreamingTransformerEngine(prov1, use_cuda=False) as eng1:
+            res_p1 = eng1.generate_dense("hybrid", max_new_tokens=3, adaptive_precision=False)
+            ckpt = eng1.checkpoint_causal_state(j1, sequence_id="hybrid-seq-1")
+            assert ckpt["tensor_count"] == 7  # gdn_state, gdn_conv_hist, conv_hist, mla_kv_latent, mla_k_rope, k, v
+    finally:
+        prov1.close()
+
+    # Audit emitted ModelStateSnapshotV2 with BOTH zero-import audit.py and audit.mjs!
+    snap_file = tmp_path / "hybrid_snapshot_v2.json"
+    snap_file.write_text(json.dumps(ckpt["snapshot"]), encoding="utf-8")
+    for cmd in (
+        [sys.executable, str(WORKSPACE_ROOT / "verifiers" / "audit.py"), "--bundle", str(snap_file)],
+        ["node", str(WORKSPACE_ROOT / "verifiers" / "audit.mjs"), "--bundle", str(snap_file)],
+    ):
+        pr = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        assert pr.returncode == 0, pr.stderr or pr.stdout
+        assert json.loads(pr.stdout)["status"] == "PASS"
+
+    # Brand-new DiskPageSpace, CausalModelStateJournal, UniversalHttpWeightProvider, and StreamingTransformerEngine!
+    prov2 = _make_hybrid_provider()
+    try:
+        j2 = CausalModelStateJournal(DiskPageSpace(ps_dir), journal_path=j_path)
+        with StreamingTransformerEngine(prov2, use_cuda=False) as eng2:
+            rest = eng2.restore_causal_state(j2, snapshot_digest=ckpt["snapshot_digest"])
+            assert rest["status"] == "PASS" and rest["tensors_restored"] == 7
+            res_p2 = eng2.generate_dense("", max_new_tokens=3, adaptive_precision=False, continue_from_state=True)
+    finally:
+        prov2.close()
+
+    assert res_p1["generated_token_ids"] + res_p2["generated_token_ids"] == res_full["generated_token_ids"]
+    assert [r["certified_lower_margin"] for r in res_p1["token_receipts"] + res_p2["token_receipts"]] == [
+        r["certified_lower_margin"] for r in res_full["token_receipts"]
+    ]
+
+    # 2. Dense GQA checkpoint + VramResidentPool INT4 destroy-and-recreate snapshot/resume parity!
+    cfg_dense = {
+        "hidden_size": d,
+        "intermediate_size": inter,
+        "model_type": "llama",
+        "num_attention_heads": h,
+        "num_hidden_layers": 2,
+        "num_key_value_heads": kv_h,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": True,
+        "vocab_size": vocab,
+    }
+    t_dense: dict[str, np.ndarray] = {
+        "model.embed_tokens.weight": (rng.standard_normal((vocab, d)) * 0.2).astype(np.float32),
+        "model.norm.weight": np.ones(d, dtype=np.float32),
+    }
+    for l_idx in range(2):
+        pfx = f"model.layers.{l_idx}"
+        t_dense[f"{pfx}.input_layernorm.weight"] = np.ones(d, dtype=np.float32)
+        t_dense[f"{pfx}.post_attention_layernorm.weight"] = np.ones(d, dtype=np.float32)
+        t_dense[f"{pfx}.self_attn.q_proj.weight"] = (rng.standard_normal((d, d)) * 0.15).astype(np.float32)
+        t_dense[f"{pfx}.self_attn.k_proj.weight"] = (rng.standard_normal(((d // h) * kv_h, d)) * 0.15).astype(np.float32)
+        t_dense[f"{pfx}.self_attn.v_proj.weight"] = (rng.standard_normal(((d // h) * kv_h, d)) * 0.15).astype(np.float32)
+        t_dense[f"{pfx}.self_attn.o_proj.weight"] = (rng.standard_normal((d, d)) * 0.15).astype(np.float32)
+        t_dense[f"{pfx}.mlp.gate_proj.weight"] = (rng.standard_normal((inter, d)) * 0.15).astype(np.float32)
+        t_dense[f"{pfx}.mlp.up_proj.weight"] = (rng.standard_normal((inter, d)) * 0.15).astype(np.float32)
+        t_dense[f"{pfx}.mlp.down_proj.weight"] = (rng.standard_normal((d, inter)) * 0.15).astype(np.float32)
+    sb_dense = pack_safetensors_bytes(t_dense)
+    cb_dense = json.dumps(cfg_dense).encode("utf-8")
+
+    def _make_dense_mem() -> ShardedSafetensorsRangeMemory:
+        return ShardedSafetensorsRangeMemory(
+            "mock/dense-resume-i4",
+            file_fetcher=lambda f: cb_dense if f == "config.json" else (_ for _ in ()).throw(FileNotFoundError(f)),
+            shard_range_fetcher=lambda _s, lo, hi: (sb_dense[lo:hi], len(sb_dense)),
+        )
+
+    mem_d_ref = _make_dense_mem()
+    with VramResidentPool(max_vram_bytes=4 * 1024 * 1024, use_cuda=CUDA_BRIDGE.supports_resident_4bit) as pool_ref:
+        try:
+            with StreamingTransformerEngine(
+                mem_d_ref, use_cuda=CUDA_BRIDGE.supports_resident_4bit, vram_pool=pool_ref, weight_quant_mode="int4"
+            ) as eng_d_ref:
+                dense_full = eng_d_ref.generate_dense("dense", max_new_tokens=6, adaptive_precision=True)
+        finally:
+            mem_d_ref.close()
+
+    ps_d_dir = tmp_path / "dense_state_ps"
+    j_d_path = tmp_path / "dense_state_journal.jsonl"
+    mem_d1 = _make_dense_mem()
+    with VramResidentPool(max_vram_bytes=4 * 1024 * 1024, use_cuda=CUDA_BRIDGE.supports_resident_4bit) as pool1:
+        try:
+            jd1 = CausalModelStateJournal(DiskPageSpace(ps_d_dir), journal_path=j_d_path)
+            with StreamingTransformerEngine(
+                mem_d1, use_cuda=CUDA_BRIDGE.supports_resident_4bit, vram_pool=pool1, weight_quant_mode="int4"
+            ) as eng_d1:
+                dense_p1 = eng_d1.generate_dense("dense", max_new_tokens=3, adaptive_precision=True)
+                ckpt_d = eng_d1.checkpoint_causal_state(jd1, sequence_id="dense-seq-1")
+        finally:
+            mem_d1.close()
+
+    mem_d2 = _make_dense_mem()
+    with VramResidentPool(max_vram_bytes=4 * 1024 * 1024, use_cuda=CUDA_BRIDGE.supports_resident_4bit) as pool2:
+        try:
+            jd2 = CausalModelStateJournal(DiskPageSpace(ps_d_dir), journal_path=j_d_path)
+            with StreamingTransformerEngine(
+                mem_d2, use_cuda=CUDA_BRIDGE.supports_resident_4bit, vram_pool=pool2, weight_quant_mode="int4"
+            ) as eng_d2:
+                eng_d2.restore_causal_state(jd2, snapshot_digest=ckpt_d["snapshot_digest"])
+                dense_p2 = eng_d2.generate_dense("", max_new_tokens=3, adaptive_precision=True, continue_from_state=True)
+                # Cross-model ground mismatch MUST refuse cleanly!
+                with pytest.raises(ModelStateRefusedError):
+                    eng_d2.restore_causal_state(
+                        CausalModelStateJournal(DiskPageSpace(ps_dir), journal_path=j_path),
+                        snapshot_digest=ckpt["snapshot_digest"],
+                    )
+        finally:
+            mem_d2.close()
+
+    assert dense_p1["generated_token_ids"] + dense_p2["generated_token_ids"] == dense_full["generated_token_ids"]
+    assert CUDA_BRIDGE.vram_usage_bytes() == 0
+
+    # 3. ProceduralGroundWeightProvider inside StreamingTransformerEngine (zero dense interior materialization!)
+    def _op(r: int, c: int, seed_k: int) -> StructuralLinearOperator:
+        r_local = np.random.default_rng(seed_k)
+        return StructuralLinearOperator(
+            rows=r,
+            cols=c,
+            alpha=0.01,
+            u_mat=(r_local.standard_normal((r, 2)) * 0.1).astype(np.float32),
+            v_mat=(r_local.standard_normal((c, 2)) * 0.1).astype(np.float32),
+        )
+
+    proc_ops = {
+        "model.embed_tokens.weight": _op(vocab, d, 1),
+        "model.layers.0.self_attn.q_proj.weight": _op(d, d, 2),
+        "model.layers.0.self_attn.k_proj.weight": _op((d // h) * kv_h, d, 3),
+        "model.layers.0.self_attn.v_proj.weight": _op((d // h) * kv_h, d, 4),
+        "model.layers.0.self_attn.o_proj.weight": _op(d, d, 5),
+        "model.layers.0.mlp.gate_proj.weight": _op(inter, d, 6),
+        "model.layers.0.mlp.up_proj.weight": _op(inter, d, 7),
+        "model.layers.0.mlp.down_proj.weight": _op(d, inter, 8),
+    }
+    proc_vecs = {
+        "model.norm.weight": np.ones(d, dtype=np.float32),
+        "model.layers.0.input_layernorm.weight": np.ones(d, dtype=np.float32),
+        "model.layers.0.post_attention_layernorm.weight": np.ones(d, dtype=np.float32),
+    }
+    proc_cfg = {**cfg_dense, "num_hidden_layers": 1}
+    proc_prov = ProceduralGroundWeightProvider(proc_ops, vectors=proc_vecs, config=proc_cfg)
+    with StreamingTransformerEngine(proc_prov, use_cuda=False) as eng_proc:
+        res_proc = eng_proc.generate_dense("vl", max_new_tokens=4, adaptive_precision=False)
+        assert res_proc["status"] == "PASS" and len(res_proc["generated_token_ids"]) == 4
+        assert proc_prov.structural_eval_calls >= 7 * 4  # 7 linear projections x 4 steps, zero dense synthesis!
+        assert proc_prov.stats()["network_bytes_fetched"] == 0
+
+    # 4. NVFP4 (`U8` packed E2M1 + `weight_scale`) + FP8 `UE8M0` through `UniversalHttpWeightProvider` -> `StreamingTransformerEngine`
+    nv_cfg = {
+        **cfg_dense,
+        "num_hidden_layers": 1,
+        "quantization_config": {"group_size": 16, "quant_method": "nvfp4"},
+    }
+    nv_blobs: dict[str, tuple[str, list[int], bytes]] = {}
+    nv_blobs["model.embed_tokens.weight"] = ("F32", [vocab, d], (rng.standard_normal((vocab, d)) * 0.2).astype(np.float32).tobytes())
+    nv_blobs["model.norm.weight"] = ("F32", [d], np.ones(d, dtype=np.float32).tobytes())
+    nv_blobs["model.layers.0.input_layernorm.weight"] = ("F32", [d], np.ones(d, dtype=np.float32).tobytes())
+    nv_blobs["model.layers.0.post_attention_layernorm.weight"] = ("F32", [d], np.ones(d, dtype=np.float32).tobytes())
+
+    def _add_nvfp4(name: str, shape: tuple[int, int]) -> None:
+        w_src = (rng.standard_normal(shape) * 0.15).astype(np.float32)
+        p_u8, s_f32, _, _, _ = quantize_fp4_e2m1_grouped(w_src, group_size=16)
+        nv_blobs[name] = ("U8", list(p_u8.shape), p_u8.tobytes())
+        nv_blobs[f"{name}_scale"] = ("F32", list(s_f32.shape), s_f32.tobytes())
+
+    _add_nvfp4("model.layers.0.self_attn.q_proj.weight", (d, d))
+    _add_nvfp4("model.layers.0.self_attn.k_proj.weight", ((d // h) * kv_h, d))
+    _add_nvfp4("model.layers.0.self_attn.v_proj.weight", ((d // h) * kv_h, d))
+    _add_nvfp4("model.layers.0.self_attn.o_proj.weight", (d, d))
+    _add_nvfp4("model.layers.0.mlp.gate_proj.weight", (inter, d))
+    _add_nvfp4("model.layers.0.mlp.up_proj.weight", (inter, d))
+    # Also exercise FP8 + UE8M0 scale path in the same checkpoint!
+    u8_fp8 = rng.choice(np.array([0x30, 0x38, 0xB0, 0xB8], dtype=np.uint8), size=(d, inter))
+    nv_blobs["model.layers.0.mlp.down_proj.weight"] = ("F8_E4M3", [d, inter], u8_fp8.tobytes())
+    nv_blobs["model.layers.0.mlp.down_proj.weight_scale_inv"] = ("U8", [1, 1], np.array([[124]], dtype=np.uint8).tobytes())
+
+    nv_hdr: dict[str, Any] = {}
+    nv_parts: list[bytes] = []
+    nv_off = 0
+    for nm, (dt, shp, bts) in nv_blobs.items():
+        nv_hdr[nm] = {"dtype": dt, "shape": shp, "data_offsets": [nv_off, nv_off + len(bts)]}
+        nv_parts.append(bts)
+        nv_off += len(bts)
+    nv_hb = json.dumps(nv_hdr, separators=(",", ":")).encode("utf-8")
+    nv_shard = struct.pack("<Q", len(nv_hb)) + nv_hb + b"".join(nv_parts)
+    nv_cfg_b = json.dumps(nv_cfg).encode("utf-8")
+    mem_nv = ShardedSafetensorsRangeMemory(
+        "mock/nvfp4-ue8m0-engine",
+        file_fetcher=lambda f: nv_cfg_b if f == "config.json" else (_ for _ in ()).throw(FileNotFoundError(f)),
+        shard_range_fetcher=lambda _s, lo, hi: (nv_shard[lo:hi], len(nv_shard)),
+    )
+    prov_nv = UniversalHttpWeightProvider(mem_nv)
+    try:
+        with StreamingTransformerEngine(prov_nv, use_cuda=False) as eng_nv:
+            res_nv = eng_nv.generate_dense("fp4", max_new_tokens=3, adaptive_precision=False)
+            assert res_nv["status"] == "PASS" and len(res_nv["generated_token_ids"]) == 3
+    finally:
+        prov_nv.close()
+
+
+def test_cross_language_auditors_for_lift_receipt_and_model_state_snapshot_v2(tmp_path: Path) -> None:
+    def _run_both_auditors(payload: dict[str, Any], name: str, *, expect_pass: bool) -> None:
+        p = tmp_path / f"{name}.json"
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        for tag, cmd in (
+            ("audit.py", [sys.executable, str(WORKSPACE_ROOT / "verifiers" / "audit.py"), "--bundle", str(p)]),
+            ("audit.mjs", ["node", str(WORKSPACE_ROOT / "verifiers" / "audit.mjs"), "--bundle", str(p)]),
+        ):
+            res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+            if expect_pass:
+                assert res.returncode == 0, f"{tag} failed on valid {name}: {res.stderr or res.stdout}"
+                assert json.loads(res.stdout)["status"] == "PASS"
+            else:
+                assert res.returncode != 0, f"{tag} unexpectedly accepted forged {name}!"
+
+    # 1. Real LiftExecutionReceipts (Tier 3 lifted AND Tier 4 fallback) from VirtualLayerModelLifter
+    lifter = VirtualLayerModelLifter(model_id="audit-lin", intention_id="audit-intent")
+    w = np.array([[1.0, 2.0], [3.0, -1.0]], dtype=np.float64)
+
+    def lin_fn(x: np.ndarray) -> np.ndarray:
+        return (w @ x.astype(np.float64)).astype(np.float32)
+
+    _, r_t4 = lifter.eval_vector(np.array([1.0, 0.0], dtype=np.float32), lin_fn, allow_tier0_pin=False)
+    lifter.eval_vector(np.array([0.0, 1.0], dtype=np.float32), lin_fn, allow_tier0_pin=False)
+    lifter.eval_vector(np.array([1.0, 1.0], dtype=np.float32), lin_fn, allow_tier0_pin=False)
+    _, r_t3 = lifter.eval_vector(np.array([1.5, 2.0], dtype=np.float32), lin_fn, allow_tier0_pin=False)
+    assert r_t4.tier_used == 4 and r_t3.tier_used == 3
+
+    d_t3 = r_t3.to_dict()
+    d_t4 = r_t4.to_dict()
+    _run_both_auditors(d_t3, "lift_t3_valid", expect_pass=True)
+    _run_both_auditors(d_t4, "lift_t4_valid", expect_pass=True)
+
+    # Forged LiftExecutionReceipt negative controls
+    _run_both_auditors({**d_t3, "receipt_digest": "0" * 64}, "lift_bad_dg", expect_pass=False)
+    _run_both_auditors({**d_t3, "tier_used": True}, "lift_bool_tier", expect_pass=False)
+    _run_both_auditors({**d_t3, "tier_name": "TIER1_FIBER_QUOTIENT"}, "lift_wrong_name", expect_pass=False)
+    _run_both_auditors({**d_t3, "teacher_called": True}, "lift_t3_teacher_true", expect_pass=False)
+    _run_both_auditors({**d_t4, "refusal_reason": None}, "lift_t4_no_reason", expect_pass=False)
+    _run_both_auditors({**d_t3, "extra_field": 1}, "lift_extra_field", expect_pass=False)
+
+    # 2. Real ModelStateSnapshotV2 (genesis pos=0 AND child pos=1) from CausalModelStateJournal
+    ps = DiskPageSpace(tmp_path / "audit_snap_ps")
+    journal = CausalModelStateJournal(ps)
+    g_dg = ModelGroundContract("m/audit", "v1", {"arch": "gdn"}, {"t": {"d": 8}}).ground_digest
+    t_a = ModelStateTensorRef.from_bytes("a.state", "F32", (4, 4), np.zeros((4, 4), dtype=np.float32).tobytes(), ps)
+    t_b = ModelStateTensorRef.from_bytes("b.conv", "F64", (2, 4), np.ones((2, 4), dtype=np.float64).tobytes(), ps)
+    s0 = ModelStateSnapshotV2(g_dg, "seq-a", "recurrent", 0, sha256_hex(b"p0"), "vl.r", (t_a, t_b), None, {"pos": 0})
+    dg0 = journal.put_snapshot(s0, expected_head_digest=None)
+    s1 = ModelStateSnapshotV2(g_dg, "seq-a", "recurrent", 1, sha256_hex(b"p1"), "vl.r", (t_a, t_b), dg0, {"pos": 1})
+    journal.put_snapshot(s1, expected_head_digest=dg0)
+
+    d_s0 = s0.to_dict()
+    d_s1 = s1.to_dict()
+    _run_both_auditors(d_s0, "snap_v2_gen_valid", expect_pass=True)
+    _run_both_auditors(d_s1, "snap_v2_child_valid", expect_pass=True)
+
+    # Forged ModelStateSnapshotV2 negative controls
+    _run_both_auditors({**d_s0, "snapshot_digest": "0" * 64}, "snap_bad_dg", expect_pass=False)
+    _run_both_auditors({**d_s0, "parent_snapshot_digest": "a" * 64}, "snap_gen_with_parent", expect_pass=False)
+    _run_both_auditors({**d_s1, "parent_snapshot_digest": None}, "snap_child_no_parent", expect_pass=False)
+    _run_both_auditors({**d_s0, "position": False}, "snap_bool_pos", expect_pass=False)
+    _run_both_auditors({**d_s0, "tensors": [t_a.to_dict(), t_a.to_dict()]}, "snap_dup_tensor", expect_pass=False)
+    _run_both_auditors(
+        {**d_s0, "tensors": [{**t_a.to_dict(), "byte_length": 60}, t_b.to_dict()]},
+        "snap_bad_blen",
+        expect_pass=False,
+    )
+    _run_both_auditors(
+        {**d_s0, "tensors": [{**t_a.to_dict(), "page_digests": ["a" * 64, "b" * 64]}, t_b.to_dict()]},
+        "snap_bad_pages",
+        expect_pass=False,
+    )
+
+    # 3. Verify both standalone auditors execute all 12 Stage 5/6 selftest positive+forgery checks!
+    for cmd in (
+        [sys.executable, str(WORKSPACE_ROOT / "verifiers" / "audit.py"), "--selftest"],
+        ["node", str(WORKSPACE_ROOT / "verifiers" / "audit.mjs"), "--selftest"],
+    ):
+        st = subprocess.run(cmd, check=True, capture_output=True, text=True)
+        parsed = json.loads(st.stdout)
+        assert parsed["status"] == "PASS" and parsed["stage56_checks"] == 12

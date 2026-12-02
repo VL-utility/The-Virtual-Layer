@@ -64,8 +64,23 @@ int main(int argc, char **argv) {
         return 6;
     }
 
+    if (argc >= 4 && strcmp(argv[2], "--emit-capsule") == 0 && vm_lift.last_capsule_len > 0u) {
+        FILE *cfp = fopen(argv[3], "wb");
+        if (!cfp) {
+            perror("fopen capsule");
+            return 7;
+        }
+        if (fwrite(vm_lift.last_capsule, 1, vm_lift.last_capsule_len, cfp) != vm_lift.last_capsule_len) {
+            fclose(cfp);
+            return 7;
+        }
+        fclose(cfp);
+    }
+
     printf("{\"status\":\"PASS\",\"exit_code\":%u,\"mem_fnv1a\":\"%08x\",\"insn_retired\":%llu,"
-           "\"work_step\":%llu,\"work_lift\":%llu,\"lifts_applied\":%u,\"lifts_refused\":%u,\"last_lift_kind\":%d}\n",
+           "\"work_step\":%llu,\"work_lift\":%llu,\"lifts_applied\":%u,\"lifts_refused\":%u,"
+           "\"last_lift_kind\":%d,\"last_capsule_len\":%u,\"last_capsule_trips\":%u,"
+           "\"last_capsule_regs\":[",
            vm_lift.exit_code,
            dg_lift,
            (unsigned long long)vm_lift.insn_retired,
@@ -73,6 +88,13 @@ int main(int argc, char **argv) {
            (unsigned long long)vm_lift.work_units,
            vm_lift.lifts_applied,
            vm_lift.lifts_refused,
-           (int)vm_lift.last_lift_kind);
+           (int)vm_lift.last_lift_kind,
+           vm_lift.last_capsule_len,
+           vm_lift.last_capsule_trips);
+    for (uint8_t i = 0; i < vm_lift.last_capsule_n_regs; i++) {
+        uint8_t rid = vm_lift.last_capsule_reg_ids[i];
+        printf("%s{\"reg\":%u,\"post_loop\":%u,\"final\":%u}", i ? "," : "", (unsigned)rid, vm_lift.last_capsule_post_regs[i], vm_lift.r[rid]);
+    }
+    printf("]}\n");
     return 0;
 }

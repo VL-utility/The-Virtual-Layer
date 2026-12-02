@@ -15,6 +15,26 @@ static void wr_u32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)(v >> 24);
 }
 
+static void wr_u64(uint8_t *p, uint64_t v) {
+    wr_u32(p, (uint32_t)v);
+    wr_u32(p + 4, (uint32_t)(v >> 32));
+}
+
+static void vlkc_init_header(uint8_t *dst, uint8_t kind) {
+    for (size_t i = 0; i < 64u; i++) dst[i] = 0u;
+    dst[0] = 'V';
+    dst[1] = 'L';
+    dst[2] = 'K';
+    dst[3] = 'C';
+    dst[4] = 1u;
+    dst[5] = kind;
+    dst[6] = 1u; /* flags bit 0: RV32 lifted block origin */
+    dst[7] = 0u;
+    wr_u64(dst + 8, 0ull);  /* origin = 0 */
+    wr_u64(dst + 16, 1ull); /* stride = 1 */
+    wr_u64(dst + 24, 0ull); /* tick = 0 */
+}
+
 static uint32_t sign_ext(uint32_t val, unsigned bits) {
     uint32_t m = 1u << (bits - 1u);
     return (val ^ m) - m;
@@ -337,6 +357,41 @@ static int try_lift_countdown_loop(VlRv32Vm *vm, uint32_t loop_pc) {
             for (int k = 0; k < 5; k++) M[d_idx][k] = new_row[k];
         }
 
+        /* Export pre-jump VLKC v1 Kind-3 (affine_z32) portable key-state capsule */
+        {
+            uint32_t dim = (uint32_t)(n_slots + 1);
+            uint32_t cap_len = 68u + 4u * dim + 4u * dim * dim;
+            if (cap_len <= VL_RV_CAPSULE_MAX) {
+                vlkc_init_header(vm->last_capsule, 3u);
+                vm->last_capsule[64] = (uint8_t)dim;
+                vm->last_capsule[65] = 0u;
+                vm->last_capsule[66] = 0u;
+                vm->last_capsule[67] = 0u;
+                for (int i = 0; i < n_slots; i++) {
+                    wr_u32(vm->last_capsule + 68u + 4u * (uint32_t)i, vm->r[slots[i]]);
+                    vm->last_capsule_reg_ids[i] = (uint8_t)slots[i];
+                }
+                wr_u32(vm->last_capsule + 68u + 4u * (uint32_t)n_slots, 1u);
+                uint32_t m_off = 68u + 4u * dim;
+                for (uint32_t i = 0; i < dim; i++) {
+                    for (uint32_t j = 0; j < dim; j++) {
+                        uint32_t mv = 0u;
+                        if (i < (uint32_t)n_slots && j < (uint32_t)n_slots) {
+                            mv = M[i][j];
+                        } else if (i < (uint32_t)n_slots && j == (uint32_t)n_slots) {
+                            mv = M[i][4];
+                        } else if (i == (uint32_t)n_slots && j == (uint32_t)n_slots) {
+                            mv = 1u;
+                        }
+                        wr_u32(vm->last_capsule + m_off + 4u * (i * dim + j), mv);
+                    }
+                }
+                vm->last_capsule_len = cap_len;
+                vm->last_capsule_trips = trips;
+                vm->last_capsule_n_regs = (uint8_t)n_slots;
+            }
+        }
+
         uint32_t P[5][5] = {{0}};
         for (int i = 0; i < 5; i++) P[i][i] = 1u;
         uint32_t base[5][5];
@@ -362,6 +417,7 @@ static int try_lift_countdown_loop(VlRv32Vm *vm, uint32_t loop_pc) {
             uint32_t acc = 0;
             for (int k = 0; k < 5; k++) acc += P[i][k] * vec_in[k];
             vm->r[slots[i]] = acc;
+            vm->last_capsule_post_regs[i] = acc;
         }
         vm->r[cnt_reg] = 0u;
         vm->pc = branch_pc + 4u;
@@ -403,6 +459,46 @@ static int try_lift_countdown_loop(VlRv32Vm *vm, uint32_t loop_pc) {
             pack_slots_128(rv_ej, n_slots, &ej_lo, &ej_hi);
             col_lo[j] = ej_lo ^ b_lo;
             col_hi[j] = ej_hi ^ b_hi;
+        }
+
+        /* Export pre-jump VLKC v1 Kind-4 (gf2_affine) portable key-state capsule */
+        {
+            uint32_t n_words = (total_bits <= 64u) ? 1u : 2u;
+            uint32_t w_pad = 64u * n_words;
+            uint32_t mat_u64s = w_pad * n_words;
+            uint32_t cap_len = 68u + 16u * n_words + 8u * mat_u64s;
+            if (cap_len <= VL_RV_CAPSULE_MAX) {
+                uint32_t rv_pre[MAX_TRACKED] = {0, 0, 0, 0};
+                for (int i = 0; i < n_slots; i++) {
+                    rv_pre[i] = vm->r[slots[i]];
+                    vm->last_capsule_reg_ids[i] = (uint8_t)slots[i];
+                }
+                uint64_t x0_lo_p = 0ull, x0_hi_p = 0ull;
+                pack_slots_128(rv_pre, n_slots, &x0_lo_p, &x0_hi_p);
+
+                vlkc_init_header(vm->last_capsule, 4u);
+                vm->last_capsule[64] = (uint8_t)n_words;
+                vm->last_capsule[65] = 0u;
+                vm->last_capsule[66] = 0u;
+                vm->last_capsule[67] = 0u;
+                wr_u64(vm->last_capsule + 68u, x0_lo_p);
+                if (n_words == 2u) wr_u64(vm->last_capsule + 76u, x0_hi_p);
+                uint32_t b_off = 68u + 8u * n_words;
+                wr_u64(vm->last_capsule + b_off, b_lo);
+                if (n_words == 2u) wr_u64(vm->last_capsule + b_off + 8u, b_hi);
+                uint32_t a_off = 68u + 16u * n_words;
+                for (uint32_t j = 0; j < w_pad; j++) {
+                    uint64_t c0 = (j < total_bits) ? col_lo[j] : 0ull;
+                    uint64_t c1 = (j < total_bits) ? col_hi[j] : 0ull;
+                    wr_u64(vm->last_capsule + a_off + 8u * (j * n_words), c0);
+                    if (n_words == 2u) {
+                        wr_u64(vm->last_capsule + a_off + 8u * (j * n_words + 1u), c1);
+                    }
+                }
+                vm->last_capsule_len = cap_len;
+                vm->last_capsule_trips = trips;
+                vm->last_capsule_n_regs = (uint8_t)n_slots;
+            }
         }
 
         uint64_t acc_lo[128];
@@ -448,10 +544,10 @@ static int try_lift_countdown_loop(VlRv32Vm *vm, uint32_t loop_pc) {
         pack_slots_128(rv_in, n_slots, &x0_lo, &x0_hi);
         gf2_128_apply(&xt_lo, &xt_hi, acc_lo, acc_hi, acc_b_lo, acc_b_hi, x0_lo, x0_hi, total_bits);
 
-        if (n_slots > 0) vm->r[slots[0]] = (uint32_t)xt_lo;
-        if (n_slots > 1) vm->r[slots[1]] = (uint32_t)(xt_lo >> 32);
-        if (n_slots > 2) vm->r[slots[2]] = (uint32_t)xt_hi;
-        if (n_slots > 3) vm->r[slots[3]] = (uint32_t)(xt_hi >> 32);
+        if (n_slots > 0) { vm->r[slots[0]] = (uint32_t)xt_lo; vm->last_capsule_post_regs[0] = (uint32_t)xt_lo; }
+        if (n_slots > 1) { vm->r[slots[1]] = (uint32_t)(xt_lo >> 32); vm->last_capsule_post_regs[1] = (uint32_t)(xt_lo >> 32); }
+        if (n_slots > 2) { vm->r[slots[2]] = (uint32_t)xt_hi; vm->last_capsule_post_regs[2] = (uint32_t)xt_hi; }
+        if (n_slots > 3) { vm->r[slots[3]] = (uint32_t)(xt_hi >> 32); vm->last_capsule_post_regs[3] = (uint32_t)(xt_hi >> 32); }
         vm->r[cnt_reg] = 0u;
         vm->pc = branch_pc + 4u;
         vm->insn_retired += (uint64_t)trips * (body_len + 2u);

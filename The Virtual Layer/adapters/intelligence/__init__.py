@@ -268,11 +268,22 @@ class HttpSafetensorsRangeMemory:
 # 2. Multi-Family Transformer & Frontier Block Realizers (`vl-core` Backed)
 # ============================================================================
 
-def apply_rotary_emb(x: np.ndarray, positions: np.ndarray, theta: float = 10000.0) -> np.ndarray:
-    """Standard half-rotated RoPE on `[seq, n_heads, head_dim]` in float32/float64."""
+def apply_rotary_emb(
+    x: np.ndarray,
+    positions: np.ndarray,
+    theta: float = 10000.0,
+    *,
+    partial_rotary_factor: float = 1.0,
+) -> np.ndarray:
+    """Standard half-rotated RoPE (with optional zero-tail partial rotation) on `[seq, n_heads, head_dim]`."""
     d = x.shape[-1]
     half = d // 2
-    freqs = 1.0 / (theta ** (np.arange(0, d, 2, dtype=np.float64) / float(d)))
+    if partial_rotary_factor < 1.0:
+        rope_angles = max(0, min(half, int(partial_rotary_factor * d) // 2))
+        freqs_rot = 1.0 / (theta ** (np.arange(0, 2 * rope_angles, 2, dtype=np.float64) / float(d)))
+        freqs = np.concatenate([freqs_rot, np.zeros(half - rope_angles, dtype=np.float64)])
+    else:
+        freqs = 1.0 / (theta ** (np.arange(0, d, 2, dtype=np.float64) / float(d)))
     angles = positions[:, None].astype(np.float64) * freqs[None, :]  # [seq, half]
     cos = np.cos(angles)[:, None, :].astype(x.dtype)
     sin = np.sin(angles)[:, None, :].astype(x.dtype)

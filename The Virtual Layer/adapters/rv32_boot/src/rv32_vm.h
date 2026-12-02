@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #define VL_RV_MEM_SIZE (256u * 1024u)
+#define VL_RV_CAPSULE_MAX 2304u
 
 typedef enum {
     VL_LIFT_NONE = 0,
@@ -26,6 +27,12 @@ typedef struct {
     uint32_t lifts_applied;
     uint32_t lifts_refused;
     VlLiftKind last_lift_kind;
+    uint8_t last_capsule[VL_RV_CAPSULE_MAX];
+    uint32_t last_capsule_len;
+    uint32_t last_capsule_trips;
+    uint8_t last_capsule_reg_ids[4];
+    uint32_t last_capsule_post_regs[4];
+    uint8_t last_capsule_n_regs;
 } VlRv32Vm;
 
 int vl_rv32_load_elf(VlRv32Vm *vm, uint8_t *mem_backing, const uint8_t *elf, size_t elf_len);

@@ -174,6 +174,91 @@ MCP_TOOLS: tuple[dict[str, Any], ...] = (
         },
         "name": "vl_audit_bundle",
     },
+    {
+        "description": "Synthesize a zero-download hybrid ProceduralModelGenome (vl.procedural-model-genome.v1), verify with standalone audit.py, and optionally execute generation purely on Virtual Layer Grounds.",
+        "inputSchema": {
+            "properties": {
+                "hidden_size": {"type": "integer"},
+                "layer_types": {"items": {"type": "string"}, "type": "array"},
+                "max_new_tokens": {"type": "integer"},
+                "model_id": {"type": "string"},
+                "n_heads": {"type": "integer"},
+                "n_kv_heads": {"type": "integer"},
+                "n_layers": {"type": "integer"},
+                "prompt": {"type": "string"},
+                "rank": {"type": "integer"},
+                "seed": {"type": "string"},
+                "use_mhc": {"type": "boolean"},
+                "vocab_size": {"type": "integer"},
+            },
+            "type": "object",
+        },
+        "name": "vl_synthesize_procedural",
+    },
+    {
+        "description": "Run the receiver-governed RawFormatVLNavigator + AutopoieticRawNavigator over raw HTTP/HTML/JSON/CSV/binary payloads or allowlisted URLs with EffectLedger WAL and inert-HTML security.",
+        "inputSchema": {
+            "properties": {
+                "approved_hosts": {"items": {"type": "string"}, "type": "array"},
+                "base_url": {"type": "string"},
+                "data_b64": {"type": "string"},
+                "epochs": {"type": "integer"},
+                "execute_network": {"type": "boolean"},
+                "intention_tag": {"type": "string"},
+                "max_steps": {"type": "integer"},
+                "min_confidence": {"type": "number"},
+                "modality": {"type": "string"},
+                "text": {"type": "string"},
+                "train_traces": {"items": {"type": "object"}, "type": "array"},
+                "url": {"type": "string"},
+            },
+            "required": ["intention_tag"],
+            "type": "object",
+        },
+        "name": "vl_navigate_raw",
+    },
+    {
+        "description": "Verify and navigate a universal shareable vl.key-state-capsule.v1 across Rust native, Python, or zero-import vl_wasm.wasm interpreters along Observable Time.",
+        "inputSchema": {
+            "properties": {
+                "capsule": {"type": "object"},
+                "delta_steps": {"type": "integer"},
+                "interpreter": {"default": "auto", "enum": ["auto", "rust", "python", "wasm"], "type": "string"},
+            },
+            "required": ["capsule", "delta_steps"],
+            "type": "object",
+        },
+        "name": "vl_capsule_navigate",
+    },
+    {
+        "description": "Run real-time native Rust Streaming Structural Vision over raw byte/text payloads or mounted external spaces under strict bounded local RAM.",
+        "inputSchema": {
+            "properties": {
+                "data_b64": {"type": "string"},
+                "dimension": {"default": 64, "type": "integer"},
+                "max_local_bytes": {"default": 65536, "type": "integer"},
+                "space_id": {"type": "string"},
+                "stream_id": {"default": "mcp.stream", "type": "string"},
+                "text": {"type": "string"},
+                "window_size": {"default": 512, "type": "integer"},
+            },
+            "type": "object",
+        },
+        "name": "vl_stream_vision",
+    },
+    {
+        "description": "Execute active in-transit path computation across local/kernel hops or multi-daemon peer relays emitting a cryptographically chained vl.path-compute-receipt.v1.",
+        "inputSchema": {
+            "properties": {
+                "hops": {"items": {"type": "object"}, "type": "array"},
+                "initial_input": {"type": "object"},
+                "pipeline_id": {"type": "string"},
+                "stage": {"type": "object"},
+            },
+            "type": "object",
+        },
+        "name": "vl_path_compute",
+    },
 )
 
 MCP_RESOURCES: tuple[dict[str, Any], ...] = (
@@ -225,6 +310,16 @@ class VLMcpServer:
             return self.backend.observe_raw(args)
         if name == "vl_inspect_model":
             return self.backend.inspect_model(args)
+        if name == "vl_synthesize_procedural":
+            return self.backend.synthesize_procedural(args)
+        if name == "vl_navigate_raw":
+            return self.backend.navigate_raw(args)
+        if name == "vl_capsule_navigate":
+            return self.backend.navigate_capsule(args)
+        if name == "vl_stream_vision":
+            return self.backend.scan_stream(args)
+        if name == "vl_path_compute":
+            return self.backend.execute_path_compute(args)
         if name == "vl_audit_bundle":
             bundle = args.get("bundle")
             if not isinstance(bundle, Mapping):

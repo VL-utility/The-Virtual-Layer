@@ -11,11 +11,14 @@ is unavailable on a host platform.
 from __future__ import annotations
 
 from array import array
+from collections.abc import Sequence
 import ctypes
+import hashlib
 import math
 from pathlib import Path
+import struct
 import sys
-from typing import Any, Sequence
+from typing import Any
 
 _WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
 
@@ -168,6 +171,51 @@ class NativeCoreBridge:
                 c_i32_p, ctypes.c_size_t, c_i32_p, c_i32_p, c_i32_p, c_i32_p, c_i32_p
             ]
             lib.vl_rho_atlas_build_i32.restype = ctypes.c_int32
+        if hasattr(lib, "vl_capsule_step_binary"):
+            lib.vl_capsule_step_binary.argtypes = [
+                c_u8_p,
+                ctypes.c_size_t,
+                ctypes.c_int64,
+                c_u8_p,
+                ctypes.c_size_t,
+                c_u8_p,
+            ]
+            lib.vl_capsule_step_binary.restype = ctypes.c_int32
+        if hasattr(lib, "vl_stream_vision_scan"):
+            c_sz_p = ctypes.POINTER(ctypes.c_size_t)
+            lib.vl_stream_vision_scan.argtypes = [
+                c_u8_p,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                c_f64_p,
+                c_f64_p,
+                c_f64_p,
+                c_u64_p,
+                c_u8_p,
+                c_u8_p,
+                c_u8_p,
+                c_f64_p,
+                c_f64_p,
+                c_u8_p,
+                ctypes.c_size_t,
+                c_sz_p,
+            ]
+            lib.vl_stream_vision_scan.restype = ctypes.c_int32
+        if hasattr(lib, "vl_active_observer_batch_f64"):
+            lib.vl_active_observer_batch_f64.argtypes = [
+                c_f64_p,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                c_f64_p,
+                c_f64_p,
+                c_f64_p,
+                c_u64_p,
+                c_u8_p,
+                c_f64_p,
+                c_f64_p,
+            ]
+            lib.vl_active_observer_batch_f64.restype = ctypes.c_int32
 
     def lcg_jump_u64(self, a: int, c: int, modulus: int, x0: int, steps: int) -> int:
         if modulus < 2:
@@ -781,6 +829,820 @@ class NativeCoreBridge:
             np.asarray(p_l, dtype=np.int32),
             next_cid,
         )
+
+    def capsule_step_binary(
+        self, capsule_bytes: bytes | bytearray, delta_steps: int, *, force_python: bool = False
+    ) -> tuple[bytes, str]:
+        r"""Step a binary `VLKC` v1 key-state capsule by `delta_steps`.
+        Returns `(updated_capsule_bytes, wire_sha256_hex)` with bit-exact parity across
+        native Rust `vl-core`, pure Python, and zero-import `vl_wasm.wasm`.
+        """
+        if isinstance(delta_steps, bool) or not isinstance(delta_steps, int):
+            raise ValueError("delta_steps must be an integer.")
+        raw = bytes(capsule_bytes)
+        if len(raw) < 64:
+            raise ValueError("VLKC binary capsule must be at least 64 bytes.")
+        if (
+            not force_python
+            and self._lib is not None
+            and hasattr(self._lib, "vl_capsule_step_binary")
+            and -(1 << 63) <= delta_steps < (1 << 63)
+        ):
+            in_buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+            out_buf = (ctypes.c_uint8 * len(raw))()
+            dg_buf = (ctypes.c_uint8 * 32)()
+            rc = self._lib.vl_capsule_step_binary(
+                in_buf, len(raw), delta_steps, out_buf, len(raw), dg_buf
+            )
+            if rc <= 0:
+                raise ValueError(f"vl_capsule_step_binary refused capsule/step (rc={rc}).")
+            return bytes(out_buf[:rc]), bytes(dg_buf).hex()
+
+        # Bit-exact pure-Python fallback
+        if raw[:4] != b"VLKC" or raw[4] != 1:
+            raise ValueError("Invalid VLKC magic or version.")
+        kind = raw[5]
+        flags = struct.unpack_from("<H", raw, 6)[0]
+        if (flags & ~1) != 0:
+            raise ValueError("Invalid VLKC flags.")
+        if (flags & 1) != 0 and kind not in (3, 4):
+            raise ValueError("VLKC flags bit 0 (RV32 block) is only valid on kinds 3 and 4.")
+        origin, stride, tick = struct.unpack_from("<qQq", raw, 8)
+        if stride == 0 or (tick - origin) % stride != 0:
+            raise ValueError("VLKC Observable Time coordinate violates explicit (origin, stride) frame.")
+        new_tick = tick + delta_steps * stride
+        if not (-(1 << 63) <= new_tick < (1 << 63)):
+            raise ValueError("VLKC new_tick overflows signed 64-bit Observable Time.")
+        out = bytearray(raw)
+        struct.pack_into("<q", out, 24, new_tick)
+
+        if kind == 1:  # lcg_mod
+            if len(raw) != 96 or delta_steps < 0:
+                raise ValueError("VLKC lcg_mod requires 96 bytes and delta_steps >= 0.")
+            a, c, modulus, x0 = struct.unpack_from("<QQQQ", raw, 64)
+            if modulus < 2 or x0 >= modulus:
+                raise ValueError("VLKC lcg_mod requires modulus >= 2 and 0 <= x0 < modulus.")
+            y = self.lcg_jump_u64(a, c, modulus, x0, delta_steps)
+            struct.pack_into("<Q", out, 88, y)
+        elif kind == 2:  # cubic_shear_u32
+            if len(raw) != 72:
+                raise ValueError("VLKC cubic_shear_u32 requires 72 bytes.")
+            x0, k = struct.unpack_from("<II", raw, 64)
+            y = self.reversible_shear_jump_u32(x0, k, delta_steps)
+            struct.pack_into("<I", out, 64, y)
+        elif kind == 3:  # affine_z32 / rv32_block_z32
+            if len(raw) < 68 or delta_steps < 0:
+                raise ValueError("VLKC affine_z32 requires delta_steps >= 0.")
+            dim = raw[64]
+            if not (1 <= dim <= 5) or raw[65:68] != b"\x00\x00\x00":
+                raise ValueError("VLKC affine_z32 requires 1 <= dim <= 5 and zero padding.")
+            exp_len = 68 + 4 * dim + 4 * dim * dim
+            if len(raw) != exp_len:
+                raise ValueError("VLKC affine_z32 byte length mismatch.")
+            state = list(struct.unpack_from(f"<{dim}I", raw, 68))
+            flat_m = struct.unpack_from(f"<{dim * dim}I", raw, 68 + 4 * dim)
+            mat = [list(flat_m[i * dim : (i + 1) * dim]) for i in range(dim)]
+            mask32 = 0xFFFF_FFFF
+
+            def _mul32(m1: list[list[int]], m2: list[list[int]]) -> list[list[int]]:
+                res = [[0] * dim for _ in range(dim)]
+                for i in range(dim):
+                    for k_idx in range(dim):
+                        v = m1[i][k_idx]
+                        if v:
+                            for j in range(dim):
+                                res[i][j] = (res[i][j] + v * m2[k_idx][j]) & mask32
+                return res
+
+            acc = [[1 if i == j else 0 for j in range(dim)] for i in range(dim)]
+            cur = mat
+            n = delta_steps
+            while n > 0:
+                if n & 1:
+                    acc = _mul32(cur, acc)
+                n >>= 1
+                if n > 0:
+                    cur = _mul32(cur, cur)
+            nxt = [sum(acc[i][j] * state[j] for j in range(dim)) & mask32 for i in range(dim)]
+            struct.pack_into(f"<{dim}I", out, 68, *nxt)
+        elif kind == 4:  # gf2_affine / rv32_block_gf2
+            if len(raw) < 68 or delta_steps < 0:
+                raise ValueError("VLKC gf2_affine requires delta_steps >= 0.")
+            n_words = raw[64]
+            if not (1 <= n_words <= 8) or raw[65:68] != b"\x00\x00\x00":
+                raise ValueError("VLKC gf2_affine requires 1 <= n_words <= 8 and zero padding.")
+            mat_u64s = 64 * n_words * n_words
+            exp_len = 68 + 16 * n_words + 8 * mat_u64s
+            if len(raw) != exp_len:
+                raise ValueError("VLKC gf2_affine byte length mismatch.")
+            x0_w = array("Q", struct.unpack_from(f"<{n_words}Q", raw, 68))
+            b_w = array("Q", struct.unpack_from(f"<{n_words}Q", raw, 68 + 8 * n_words))
+            a_cols = array("Q", struct.unpack_from(f"<{mat_u64s}Q", raw, 68 + 16 * n_words))
+            if force_python:
+                # Pure-Python arbitrary-precision GF(2) fallback
+                out_a, out_b = self._gf2_pow_python_only(a_cols, b_w, n_words, delta_steps)
+                w = 64 * n_words
+                mask64 = (1 << 64) - 1
+                x_int = sum(int(x0_w[u]) << (64 * u) for u in range(n_words))
+                res_int = sum(int(out_b[u]) << (64 * u) for u in range(n_words))
+                for j in range(w):
+                    if (x_int >> j) & 1:
+                        col_int = sum(int(out_a[j * n_words + u]) << (64 * u) for u in range(n_words))
+                        res_int ^= col_int
+                nxt_w = [(res_int >> (64 * u)) & mask64 for u in range(n_words)]
+            else:
+                nxt_arr = self.gf2_affine_pow_u64(a_cols, b_w, x0_w, n_words, delta_steps)
+                nxt_w = [int(v) for v in nxt_arr]
+            struct.pack_into(f"<{n_words}Q", out, 68, *nxt_w)
+        else:
+            raise ValueError(f"Unsupported VLKC kind {kind}.")
+
+        final_bytes = bytes(out)
+        return final_bytes, hashlib.sha256(final_bytes).hexdigest()
+
+    @staticmethod
+    def _gf2_pow_python_only(
+        a_buf: array, b_buf: array, n_words: int, steps: int
+    ) -> tuple[array, array]:
+        w = 64 * n_words
+        mat_len = w * n_words
+        out_a = array("Q", [0]) * mat_len
+        out_b = array("Q", [0]) * n_words
+        if steps == 0:
+            for j in range(w):
+                out_a[j * n_words + (j >> 6)] = 1 << (j & 63)
+            return out_a, out_b
+        if steps == 1:
+            return array("Q", a_buf), array("Q", b_buf)
+        mask64 = (1 << 64) - 1
+        cols_init = [
+            sum(int(a_buf[j * n_words + u]) << (64 * u) for u in range(n_words))
+            for j in range(w)
+        ]
+        off_init = sum(int(b_buf[u]) << (64 * u) for u in range(n_words))
+
+        def _compose(c2: list[int], o2: int, c1: list[int], o1: int) -> tuple[list[int], int]:
+            oc = [0] * w
+            oo = o2
+            for g in range(w >> 3):
+                sh = g << 3
+                lut = [0] * 256
+                for bit in range(8):
+                    st = 1 << bit
+                    cv = c2[sh + bit]
+                    for pr in range(st):
+                        lut[st + pr] = lut[pr] ^ cv
+                for k_idx in range(w):
+                    idx = (c1[k_idx] >> sh) & 0xFF
+                    if idx:
+                        oc[k_idx] ^= lut[idx]
+                b_idx = (o1 >> sh) & 0xFF
+                if b_idx:
+                    oo ^= lut[b_idx]
+            return oc, oo
+
+        acc_c = list(cols_init)
+        acc_o = off_init
+        for bit in range(steps.bit_length() - 2, -1, -1):
+            acc_c, acc_o = _compose(acc_c, acc_o, acc_c, acc_o)
+            if (steps >> bit) & 1:
+                acc_c, acc_o = _compose(cols_init, off_init, acc_c, acc_o)
+        for j in range(w):
+            cj = acc_c[j]
+            base_off = j * n_words
+            for u in range(n_words):
+                out_a[base_off + u] = (cj >> (64 * u)) & mask64
+        for u in range(n_words):
+            out_b[u] = (acc_o >> (64 * u)) & mask64
+        return out_a, out_b
+
+    def stream_vision_scan(
+        self,
+        data: bytes | bytearray | memoryview,
+        *,
+        window_size: int,
+        dim: int,
+        fast_state: array,
+        slow_state: array,
+        cfg_state: array,
+        meta_state: array,
+        force_python: bool = False,
+    ) -> dict[str, Any]:
+        r"""Real-time streaming Structural Vision scan over contiguous byte buffer `data`.
+        Mutates caller-owned `fast_state`, `slow_state`, `cfg_state`, and `meta_state` in place
+        with zero per-window heap allocation on the native Rust path, and matches the pure-Python
+        reference fallback bit-for-bit on routes, modalities, law flags, and residuals.
+        """
+        if not (1 <= dim <= 1024) or window_size < 1:
+            raise ValueError("Require 1 <= dim <= 1024 and window_size >= 1.")
+        if (
+            fast_state.typecode != "d"
+            or slow_state.typecode != "d"
+            or cfg_state.typecode != "d"
+            or meta_state.typecode != "Q"
+            or len(fast_state) != dim
+            or len(slow_state) != dim
+            or len(cfg_state) != 12
+            or len(meta_state) != 10
+        ):
+            raise ValueError("Invalid state buffer types or lengths for stream_vision_scan.")
+
+        mv = memoryview(data)
+        if mv.format != "B" or not mv.c_contiguous:
+            mv = memoryview(bytes(data))
+        data_len = len(mv)
+        if data_len == 0:
+            return {
+                "backend": "rust-vl-core" if (not force_python and self._lib is not None) else "python-ref",
+                "last_window_sha256": hashlib.sha256(b"").hexdigest(),
+                "law_flags": bytearray(),
+                "modalities": bytearray(),
+                "residuals": array("d"),
+                "routes": bytearray(),
+                "surprises": array("d"),
+                "windows_written": 0,
+            }
+
+        n_win = (data_len + window_size - 1) // window_size
+        out_routes = bytearray(n_win)
+        out_mods = bytearray(n_win)
+        out_laws = bytearray(n_win)
+        out_res = array("d", [0.0]) * n_win
+        out_surp = array("d", [0.0]) * n_win
+
+        if not force_python and self._lib is not None and hasattr(self._lib, "vl_stream_vision_scan"):
+            c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+            c_f64_p = ctypes.POINTER(ctypes.c_double)
+            c_u64_p = ctypes.POINTER(ctypes.c_uint64)
+            if isinstance(data, bytearray):
+                d_ptr = ctypes.cast(ctypes.addressof((ctypes.c_uint8 * data_len).from_buffer(data)), c_u8_p)
+            else:
+                d_buf = (ctypes.c_uint8 * data_len).from_buffer_copy(mv)
+                d_ptr = ctypes.cast(d_buf, c_u8_p)
+            fast_p = ctypes.cast(ctypes.addressof((ctypes.c_double * dim).from_buffer(fast_state)), c_f64_p)
+            slow_p = ctypes.cast(ctypes.addressof((ctypes.c_double * dim).from_buffer(slow_state)), c_f64_p)
+            cfg_p = ctypes.cast(ctypes.addressof((ctypes.c_double * 12).from_buffer(cfg_state)), c_f64_p)
+            meta_p = ctypes.cast(ctypes.addressof((ctypes.c_uint64 * 10).from_buffer(meta_state)), c_u64_p)
+            rt_p = ctypes.cast(ctypes.addressof((ctypes.c_uint8 * n_win).from_buffer(out_routes)), c_u8_p)
+            mo_p = ctypes.cast(ctypes.addressof((ctypes.c_uint8 * n_win).from_buffer(out_mods)), c_u8_p)
+            lw_p = ctypes.cast(ctypes.addressof((ctypes.c_uint8 * n_win).from_buffer(out_laws)), c_u8_p)
+            re_p = ctypes.cast(ctypes.addressof((ctypes.c_double * n_win).from_buffer(out_res)), c_f64_p)
+            su_p = ctypes.cast(ctypes.addressof((ctypes.c_double * n_win).from_buffer(out_surp)), c_f64_p)
+            dg_buf = (ctypes.c_uint8 * 32)()
+            written = ctypes.c_size_t(0)
+            rc = self._lib.vl_stream_vision_scan(
+                d_ptr,
+                data_len,
+                window_size,
+                dim,
+                fast_p,
+                slow_p,
+                cfg_p,
+                meta_p,
+                rt_p,
+                mo_p,
+                lw_p,
+                re_p,
+                su_p,
+                dg_buf,
+                n_win,
+                ctypes.byref(written),
+            )
+            if rc != 0:
+                raise ValueError(f"vl_stream_vision_scan failed (rc={rc}).")
+            return {
+                "backend": "rust-vl-core",
+                "last_window_sha256": bytes(dg_buf).hex(),
+                "law_flags": out_laws,
+                "modalities": out_mods,
+                "residuals": out_res,
+                "routes": out_routes,
+                "surprises": out_surp,
+                "windows_written": int(written.value),
+            }
+
+        # Bit-exact pure-Python reference implementation
+        return self._stream_vision_scan_python(
+            mv, window_size, dim, fast_state, slow_state, cfg_state, meta_state
+        )
+
+    _DET_SQRT2: float = struct.unpack("<d", struct.pack("<Q", 0x3FF6_A09E_667F_3BCD))[0]
+    _DET_LN2_HI: float = struct.unpack("<d", struct.pack("<Q", 0x3FE6_2E42_FEE0_0000))[0]
+    _DET_LN2_LO: float = struct.unpack("<d", struct.pack("<Q", 0x3DEA_39EF_3579_3C76))[0]
+    _DET_INV_LN2: float = struct.unpack("<d", struct.pack("<Q", 0x3FF7_1547_652B_82FE))[0]
+    _DET_LN_C: tuple[float, ...] = tuple(
+        struct.unpack("<d", struct.pack("<Q", h))[0]
+        for h in (
+            0x3FD5_5555_5555_5555,  # 1/3
+            0x3FC9_9999_9999_999A,  # 1/5
+            0x3FC2_4924_9249_2492,  # 1/7
+            0x3FBC_71C7_1C71_C71C,  # 1/9
+            0x3FB7_45D1_745D_1746,  # 1/11
+            0x3FB3_B13B_13B1_3B14,  # 1/13
+            0x3FB1_1111_1111_1111,  # 1/15
+            0x3FAE_1E1E_1E1E_1E1E,  # 1/17
+            0x3FAA_F286_BCA1_AF28,  # 1/19
+        )
+    )
+
+    @classmethod
+    def _det_ln_poly(cls, s: float) -> float:
+        c = cls._DET_LN_C
+        z = s * s
+        p = c[8]
+        p = p * z + c[7]
+        p = p * z + c[6]
+        p = p * z + c[5]
+        p = p * z + c[4]
+        p = p * z + c[3]
+        p = p * z + c[2]
+        p = p * z + c[1]
+        p = p * z + c[0]
+        return (2.0 * s) * (p * z + 1.0)
+
+    @classmethod
+    def _det_split_f64(cls, x: float) -> tuple[int, float]:
+        bits = struct.unpack("<Q", struct.pack("<d", x))[0]
+        exp_bits = (bits >> 52) & 0x7FF
+        e_adj = 0
+        if exp_bits == 0:
+            x = x * 18_014_398_509_481_984.0
+            bits = struct.unpack("<Q", struct.pack("<d", x))[0]
+            exp_bits = (bits >> 52) & 0x7FF
+            e_adj = -54
+        e = (exp_bits - 1023) + e_adj
+        m = struct.unpack(
+            "<d",
+            struct.pack("<Q", 0x3FF0_0000_0000_0000 | (bits & 0x000F_FFFF_FFFF_FFFF)),
+        )[0]
+        if m >= cls._DET_SQRT2:
+            m = m * 0.5
+            e += 1
+        return e, m
+
+    @classmethod
+    def _det_ln_f64(cls, x: float) -> float:
+        e, m = cls._det_split_f64(x)
+        s = (m - 1.0) / (m + 1.0)
+        ln_m = cls._det_ln_poly(s)
+        ef = float(e)
+        return ef * cls._DET_LN2_HI + (ef * cls._DET_LN2_LO + ln_m)
+
+    @classmethod
+    def _det_log2_f64(cls, x: float) -> float:
+        e, m = cls._det_split_f64(x)
+        s = (m - 1.0) / (m + 1.0)
+        ln_m = cls._det_ln_poly(s)
+        return float(e) + ln_m * cls._DET_INV_LN2
+
+    @classmethod
+    def _det_ln1p_f64(cls, x: float) -> float:
+        if x == 0.0:
+            return 0.0
+        if x < 0.4:
+            u = x / (2.0 + x)
+            return cls._det_ln_poly(u)
+        return cls._det_ln_f64(1.0 + x)
+
+    @staticmethod
+    def _validate_stream_cfg_py(
+        cfg_state: array, fast_state: array, slow_state: array, seq: int
+    ) -> tuple[float, ...]:
+        vals = tuple(float(cfg_state[i]) for i in range(12))
+        if not all(math.isfinite(v) for v in vals):
+            raise ValueError("Non-finite float in observer cfg_state.")
+        fw, fa, sa, gain, max_fa, max_sa, err_a, min_scale, ins_r, nov_r, set_r, cur_scale = vals
+        if not (
+            0.0 <= fw <= 1.0
+            and 0.0 <= fa <= 1.0
+            and 0.0 <= sa <= 1.0
+            and 0.0 <= gain <= 1.0
+            and 0.0 <= max_fa <= 1.0
+            and 0.0 <= max_sa <= 1.0
+            and 0.0 <= err_a <= 1.0
+            and fa <= max_fa
+            and sa <= max_sa
+            and min_scale > 0.0
+            and cur_scale >= 0.0
+            and 0.0 < set_r < ins_r < nov_r
+            and nov_r > 1.0
+        ):
+            raise ValueError("Invalid observer cfg_state thresholds.")
+        if seq > 0 and (
+            any(not math.isfinite(v) for v in fast_state)
+            or any(not math.isfinite(v) for v in slow_state)
+        ):
+            raise ValueError("Non-finite float in fast_state or slow_state.")
+        return vals
+
+    @staticmethod
+    def _splitmix64(x: int) -> int:
+        mask = 0xFFFF_FFFF_FFFF_FFFF
+        x = (x + 0x9E37_79B9_7F4A_7C15) & mask
+        x = ((x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9) & mask
+        x = ((x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB) & mask
+        return (x ^ (x >> 31)) & mask
+
+    @classmethod
+    def _stream_vision_scan_python(
+        cls,
+        mv: memoryview,
+        window_size: int,
+        dim: int,
+        fast_state: array,
+        slow_state: array,
+        cfg_state: array,
+        meta_state: array,
+    ) -> dict[str, Any]:
+        rv32_ops = frozenset({0x03, 0x13, 0x17, 0x23, 0x33, 0x37, 0x63, 0x67, 0x6F, 0x73})
+        mask64 = 0xFFFF_FFFF_FFFF_FFFF
+        data_len = len(mv)
+        n_win = (data_len + window_size - 1) // window_size
+        out_routes = bytearray(n_win)
+        out_mods = bytearray(n_win)
+        out_laws = bytearray(n_win)
+        out_res = array("d", [0.0]) * n_win
+        out_surp = array("d", [0.0]) * n_win
+
+        seq = int(meta_state[0])
+        fw, fa, sa, gain, max_fa, max_sa, err_a, min_scale, ins_r, nov_r, set_r, cur_scale = (
+            cls._validate_stream_cfg_py(cfg_state, fast_state, slow_state, seq)
+        )
+        stable_steps = int(meta_state[1])
+        total_bytes = int(meta_state[2])
+        routine_cnt = int(meta_state[3])
+        inspect_cnt = int(meta_state[4])
+        novel_cnt = int(meta_state[5])
+        warmup_cnt = int(meta_state[6])
+        law_hits = int(meta_state[7])
+        prev_key = int(meta_state[8])
+        prev_delta = int(meta_state[9])
+
+        # Precompute deterministic slot/sign mapping for 48 features
+        slots = []
+        signs = []
+        for idx in range(48):
+            h = cls._splitmix64((idx + 0x564C_5356_0001) & mask64)
+            slots.append(h % dim)
+            signs.append(1.0 if ((h >> 32) & 1) == 0 else -1.0)
+
+        last_slice = b""
+        for w_idx in range(n_win):
+            start = w_idx * window_size
+            end = min(start + window_size, data_len)
+            win = bytes(mv[start:end])
+            last_slice = win
+            n = len(win)
+            hist = [0] * 256
+            sum_b = 0
+            sum_sq = 0
+            transitions = 0
+            prev_b = win[0]
+            fnv = 0xCBF2_9CE4_8422_2325
+            for b in win:
+                hist[b] += 1
+                sum_b += b
+                sum_sq += b * b
+                if b != prev_b:
+                    transitions += 1
+                    prev_b = b
+                fnv = ((fnv ^ b) * 0x0000_0100_0000_01B3) & mask64
+
+            inv_n = 1.0 / n
+            printable = whitespace = digits = alpha_u = alpha_l = ctrl_bad = high_bit = unique_b = 0
+            entropy = 0.0
+            for bv, cnt in enumerate(hist):
+                if cnt == 0:
+                    continue
+                unique_b += 1
+                p = cnt * inv_n
+                entropy -= p * cls._det_log2_f64(p)
+                if bv <= 8 or (14 <= bv <= 31) or bv == 127:
+                    ctrl_bad += cnt
+                elif bv in (9, 10, 11, 12, 13, 32):
+                    whitespace += cnt
+                    printable += cnt
+                elif 48 <= bv <= 57:
+                    digits += cnt
+                    printable += cnt
+                elif 65 <= bv <= 90:
+                    alpha_u += cnt
+                    printable += cnt
+                elif 97 <= bv <= 122:
+                    alpha_l += cnt
+                    printable += cnt
+                elif 33 <= bv <= 126:
+                    printable += cnt
+                else:
+                    high_bit += cnt
+
+            n_words32 = n // 4
+            rv32_hits = 0
+            if n >= 16 and (n & 3) == 0 and (ctrl_bad > 0 or high_bit > 0):
+                for idx32 in range(n_words32):
+                    if (win[4 * idx32] & 0x7F) in rv32_ops:
+                        rv32_hits += 1
+
+            trimmed = win.lstrip(b" \t\r\n")
+            head = win[:256]
+            has_nl = (hist[10] > 0) or (hist[13] > 0)
+            is_http = has_nl and head.startswith(
+                (b"HTTP/1.", b"HTTP/2 ", b"GET ", b"POST ", b"PUT ", b"DELETE ", b"HEAD ", b"PATCH ")
+            )
+            pr_ratio = printable * inv_n
+            low_trim = trimmed[:20].lower()
+            if is_http:
+                mod = 5
+            elif (
+                ctrl_bad == 0
+                and pr_ratio >= 0.90
+                and trimmed
+                and trimmed[0] in (ord("{"), ord("["))
+                and (hist[ord(":")] > 0 or hist[ord(",")] > 0 or hist[ord("}")] > 0 or hist[ord("]")] > 0)
+            ):
+                mod = 2
+            elif ctrl_bad == 0 and pr_ratio >= 0.90 and (
+                low_trim.startswith((b"<!doctype html", b"<html", b"<body", b"<div", b"<a "))
+                or (hist[ord("<")] >= 2 and hist[ord(">")] >= 2 and hist[ord("/")] >= 1)
+            ):
+                mod = 3
+            elif ctrl_bad == 0 and high_bit == 0 and pr_ratio >= 0.95:
+                is_table = False
+                if hist[10] >= 1 and (hist[ord(",")] >= 2 or hist[9] >= 2):
+                    for delim in (ord(","), 9):
+                        lcnts: list[int] = []
+                        cur_c = 0
+                        has_nw = False
+                        for b in win:
+                            if b == 10:
+                                if has_nw:
+                                    lcnts.append(cur_c)
+                                    if len(lcnts) == 4:
+                                        break
+                                cur_c = 0
+                                has_nw = False
+                            else:
+                                if b == delim:
+                                    cur_c += 1
+                                if b not in (32, 9, 13):
+                                    has_nw = True
+                        if len(lcnts) < 4 and has_nw:
+                            lcnts.append(cur_c)
+                        if len(lcnts) >= 2 and lcnts[0] >= 1 and all(c == lcnts[0] for c in lcnts[1:]):
+                            is_table = True
+                            break
+                mod = 4 if is_table else 1
+            elif n_words32 >= 4 and rv32_hits * 5 >= n_words32 * 3:
+                mod = 6
+            else:
+                mod = 0
+
+            mean = sum_b * inv_n
+            std = math.sqrt(max(0.0, sum_sq * inv_n - mean * mean))
+            feats = [0.0] * 48
+            feats[0] = cls._det_ln1p_f64(float(n))
+            feats[1] = entropy / 8.0
+            feats[2] = unique_b / 256.0
+            feats[3] = mean / 255.0
+            feats[4] = std / 128.0
+            feats[5] = transitions * inv_n
+            feats[6] = pr_ratio
+            feats[7] = whitespace * inv_n
+            feats[8] = digits * inv_n
+            feats[9] = alpha_u * inv_n
+            feats[10] = alpha_l * inv_n
+            feats[11] = ctrl_bad * inv_n
+            feats[12] = high_bit * inv_n
+            feats[13] = hist[0] * inv_n
+            feats[14] = (hist[123] + hist[125] + hist[91] + hist[93]) * inv_n
+            feats[15] = (hist[58] + hist[34]) * inv_n
+            feats[16] = (hist[60] + hist[62] + hist[47] + hist[61]) * inv_n
+            feats[17] = (hist[44] + hist[9]) * inv_n
+            feats[18] = (hist[10] + hist[13]) * inv_n
+            feats[19] = (rv32_hits / n_words32) if n_words32 > 0 else 0.0
+            feats[20] = win[0] / 255.0
+            feats[21] = win[-1] / 255.0
+            feats[22] = win[n // 2] / 255.0
+            feats[23] = 1.0 if is_http else 0.0
+            feats[24 + mod] = 1.0
+            feats[31] = 1.0
+            for bk in range(16):
+                feats[32 + bk] = sum(hist[bk * 16 : (bk + 1) * 16]) * inv_n
+
+            latent = [0.0] * dim
+            for idx, raw_v in enumerate(feats):
+                if raw_v != 0.0:
+                    sc = math.copysign(cls._det_ln1p_f64(abs(raw_v)), raw_v)
+                    latent[slots[idx]] += signs[idx] * sc
+            norm_sq = 0.0
+            for v in latent:
+                norm_sq += v * v
+            norm = math.sqrt(norm_sq)
+            if norm > 0.0:
+                inv_norm = 1.0 / norm
+                latent = [v * inv_norm for v in latent]
+
+            if seq == 0:
+                for j in range(dim):
+                    fast_state[j] = latent[j]
+                    slow_state[j] = latent[j]
+                if cur_scale < min_scale:
+                    cur_scale = min_scale
+                seq = 1
+                stable_steps = 0
+                rt, residual, ratio = 0, -1.0, -1.0
+            else:
+                one_m_fw = 1.0 - fw
+                sq_err = 0.0
+                for j in range(dim):
+                    pred = fw * fast_state[j] + one_m_fw * slow_state[j]
+                    d = latent[j] - pred
+                    sq_err += d * d
+                residual = math.sqrt(sq_err / dim)
+                scale_before = max(cur_scale, min_scale)
+                ratio = residual / scale_before
+                if ratio >= nov_r:
+                    rt = 3
+                elif ratio >= ins_r:
+                    rt = 2
+                else:
+                    rt = 1
+                nov = min(1.0, max(0.0, (ratio - 1.0) / (nov_r - 1.0)))
+                fa_u = min(max_fa, fa + gain * nov)
+                sa_u = min(max_sa, sa * (1.0 + 4.0 * nov))
+                for j in range(dim):
+                    fast_state[j] += fa_u * (latent[j] - fast_state[j])
+                    slow_state[j] += sa_u * (latent[j] - slow_state[j])
+                cur_scale = max(
+                    min_scale,
+                    math.sqrt((1.0 - err_a) * (cur_scale * cur_scale) + err_a * (residual * residual)),
+                )
+                stable_steps = (stable_steps + 1) if ratio <= set_r else 0
+                seq += 1
+
+            w_key = struct.unpack_from("<Q", win, 0)[0] if (mod in (0, 6) and n >= 8) else fnv
+            if seq <= 1:
+                law_f = 0
+            elif w_key == prev_key:
+                law_f = 1
+            else:
+                d_key = (w_key - prev_key) & mask64
+                if seq >= 3 and d_key == prev_delta and d_key != 0:
+                    law_f = 2
+                elif rt == 1 and 0.0 <= residual < 0.05:
+                    law_f = 3
+                else:
+                    law_f = 0
+            if seq >= 2:
+                prev_delta = (w_key - prev_key) & mask64
+            prev_key = w_key
+            if law_f != 0:
+                law_hits += 1
+
+            total_bytes += n
+            if rt == 0:
+                warmup_cnt += 1
+            elif rt == 1:
+                routine_cnt += 1
+            elif rt == 2:
+                inspect_cnt += 1
+            else:
+                novel_cnt += 1
+
+            out_routes[w_idx] = rt
+            out_mods[w_idx] = mod
+            out_laws[w_idx] = law_f
+            out_res[w_idx] = residual
+            out_surp[w_idx] = ratio
+
+        cfg_state[11] = cur_scale
+        meta_state[0] = seq
+        meta_state[1] = stable_steps
+        meta_state[2] = total_bytes
+        meta_state[3] = routine_cnt
+        meta_state[4] = inspect_cnt
+        meta_state[5] = novel_cnt
+        meta_state[6] = warmup_cnt
+        meta_state[7] = law_hits
+        meta_state[8] = prev_key
+        meta_state[9] = prev_delta
+
+        return {
+            "backend": "python-ref",
+            "last_window_sha256": hashlib.sha256(last_slice).hexdigest(),
+            "law_flags": out_laws,
+            "modalities": out_mods,
+            "residuals": out_res,
+            "routes": out_routes,
+            "surprises": out_surp,
+            "windows_written": n_win,
+        }
+
+    def active_observer_batch_f64(
+        self,
+        vectors: Any,
+        *,
+        fast_state: array,
+        slow_state: array,
+        cfg_state: array,
+        meta_state: array,
+        force_python: bool = False,
+    ) -> tuple[bytearray, array, array]:
+        """Batch native Rust two-timescale `ActiveStreamObserver` over `[n_steps, dim]` float64 rows."""
+        dim = len(fast_state)
+        if not (1 <= dim <= 4096) or len(slow_state) != dim or len(cfg_state) != 12 or len(meta_state) != 2:
+            raise ValueError("Invalid state buffer dimensions for active_observer_batch_f64.")
+        if isinstance(vectors, array) and vectors.typecode == "d":
+            flat = vectors
+            if len(flat) % dim != 0:
+                raise ValueError("Flat vector length not divisible by dim.")
+            n_steps = len(flat) // dim
+            v_ptr_raw = ctypes.addressof((ctypes.c_double * len(flat)).from_buffer(flat)) if len(flat) > 0 else 0
+        else:
+            import numpy as np
+
+            arr = np.ascontiguousarray(vectors, dtype=np.float64)
+            if arr.ndim != 2 or int(arr.shape[1]) != dim:
+                raise ValueError("vectors must be 2D [n_steps, dim].")
+            n_steps = int(arr.shape[0])
+            flat = arr
+            v_ptr_raw = int(arr.ctypes.data) if n_steps > 0 else 0
+
+        out_routes = bytearray(n_steps)
+        out_res = array("d", [0.0]) * n_steps
+        out_surp = array("d", [0.0]) * n_steps
+        if n_steps == 0:
+            return out_routes, out_res, out_surp
+
+        if not force_python and self._lib is not None and hasattr(self._lib, "vl_active_observer_batch_f64"):
+            c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+            c_f64_p = ctypes.POINTER(ctypes.c_double)
+            c_u64_p = ctypes.POINTER(ctypes.c_uint64)
+            rc = self._lib.vl_active_observer_batch_f64(
+                ctypes.cast(v_ptr_raw, c_f64_p),
+                n_steps,
+                dim,
+                ctypes.cast(ctypes.addressof((ctypes.c_double * dim).from_buffer(fast_state)), c_f64_p),
+                ctypes.cast(ctypes.addressof((ctypes.c_double * dim).from_buffer(slow_state)), c_f64_p),
+                ctypes.cast(ctypes.addressof((ctypes.c_double * 12).from_buffer(cfg_state)), c_f64_p),
+                ctypes.cast(ctypes.addressof((ctypes.c_uint64 * 2).from_buffer(meta_state)), c_u64_p),
+                ctypes.cast(ctypes.addressof((ctypes.c_uint8 * n_steps).from_buffer(out_routes)), c_u8_p),
+                ctypes.cast(ctypes.addressof((ctypes.c_double * n_steps).from_buffer(out_res)), c_f64_p),
+                ctypes.cast(ctypes.addressof((ctypes.c_double * n_steps).from_buffer(out_surp)), c_f64_p),
+            )
+            if rc != 0:
+                raise ValueError(f"vl_active_observer_batch_f64 failed (rc={rc}).")
+            return out_routes, out_res, out_surp
+
+        seq = int(meta_state[0])
+        fw, fa, sa, gain, max_fa, max_sa, err_a, min_scale, ins_r, nov_r, set_r, cur_scale = (
+            self._validate_stream_cfg_py(cfg_state, fast_state, slow_state, seq)
+        )
+        stable = int(meta_state[1])
+        rows = [flat[i * dim : (i + 1) * dim] for i in range(n_steps)] if isinstance(flat, array) else flat
+        for i in range(n_steps):
+            row = [float(v) for v in rows[i]]
+            if not all(math.isfinite(v) for v in row):
+                raise ValueError("Non-finite float in active_observer_batch_f64.")
+            if seq == 0:
+                for j in range(dim):
+                    fast_state[j] = row[j]
+                    slow_state[j] = row[j]
+                cur_scale = max(cur_scale, min_scale)
+                seq = 1
+                stable = 0
+                out_routes[i] = 0
+                out_res[i] = -1.0
+                out_surp[i] = -1.0
+            else:
+                sq = 0.0
+                for j in range(dim):
+                    pred = fw * fast_state[j] + (1.0 - fw) * slow_state[j]
+                    d = row[j] - pred
+                    sq += d * d
+                res = math.sqrt(sq / dim)
+                sb = max(cur_scale, min_scale)
+                rat = res / sb
+                rt = 3 if rat >= nov_r else (2 if rat >= ins_r else 1)
+                nov = min(1.0, max(0.0, (rat - 1.0) / (nov_r - 1.0)))
+                fa_u = min(max_fa, fa + gain * nov)
+                sa_u = min(max_sa, sa * (1.0 + 4.0 * nov))
+                for j in range(dim):
+                    fast_state[j] += fa_u * (row[j] - fast_state[j])
+                    slow_state[j] += sa_u * (row[j] - slow_state[j])
+                cur_scale = max(
+                    min_scale,
+                    math.sqrt((1.0 - err_a) * (cur_scale * cur_scale) + err_a * (res * res)),
+                )
+                stable = (stable + 1) if rat <= set_r else 0
+                seq += 1
+                out_routes[i] = rt
+                out_res[i] = res
+                out_surp[i] = rat
+        cfg_state[11] = cur_scale
+        meta_state[0] = seq
+        meta_state[1] = stable
+        return out_routes, out_res, out_surp
 
 
 BRIDGE = NativeCoreBridge()

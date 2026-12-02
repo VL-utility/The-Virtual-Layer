@@ -698,11 +698,12 @@ class VramResidentPool:
         group_size: int | None = None,
         pinned: bool = False,
         acquire_in_flight: bool = False,
+        replace: bool = False,
     ) -> _PoolEntry:
         qmode, gs = _normalize_quant_spec(quant_mode, group_size)
         with self._lock:
             existing = self._entries.get(key)
-            if existing is not None and existing.quant_mode == qmode and existing.group_size == gs:
+            if not replace and existing is not None and existing.quant_mode == qmode and existing.group_size == gs:
                 self._entries.move_to_end(key)
                 if pinned:
                     existing.pinned = True
@@ -748,13 +749,14 @@ class VramResidentPool:
             est_bytes = int(packed.nbytes + scales.nbytes)
 
         with self._lock:
-            # Double-check after reacquiring lock: reuse if a concurrent thread already admitted identical (key, qmode, gs)!
+            # Double-check after reacquiring lock: reuse if a concurrent thread already admitted identical (key, qmode, gs),
+            # unless `replace=True` explicitly requests replacing stale weights after in-flight kernels finish!
             replace_deadline = time.monotonic() + self._wait_timeout_seconds
             while True:
                 existing = self._entries.get(key)
                 if existing is None:
                     break
-                if existing.quant_mode == qmode and existing.group_size == gs:
+                if not replace and existing.quant_mode == qmode and existing.group_size == gs:
                     self._entries.move_to_end(key)
                     if pinned:
                         existing.pinned = True
@@ -769,7 +771,7 @@ class VramResidentPool:
                     raise MemoryError(f"Timed out waiting for in-flight entry {key!r} to finish before replacement.")
                 self._cond.wait(timeout=rem_rep)
 
-            reused = self._evict_for(est_bytes, reuse_spec=(key, qmode, gs))
+            reused = self._evict_for(est_bytes, reuse_spec=(None if replace else (key, qmode, gs)))
             if reused is not None:
                 self._entries.move_to_end(key)
                 if pinned:
@@ -780,7 +782,7 @@ class VramResidentPool:
 
             # Re-verify no concurrent waiter inserted `key` while we waited inside `_evict_for`
             existing = self._entries.get(key)
-            if existing is not None and existing.quant_mode == qmode and existing.group_size == gs:
+            if not replace and existing is not None and existing.quant_mode == qmode and existing.group_size == gs:
                 self._entries.move_to_end(key)
                 if pinned:
                     existing.pinned = True
@@ -860,8 +862,9 @@ class VramResidentPool:
         quant_mode: str = "int4",
         group_size: int | None = None,
         pinned: bool = False,
+        replace: bool = False,
     ) -> _PoolEntry:
-        """Fetch resident entry by `key`, or quantize/upload via `weight_loader()` on miss."""
+        """Fetch resident entry by `key`, or quantize/upload via `weight_loader()` on miss (or when `replace=True`)."""
         return self._put_or_get_internal(
             key,
             weight_loader,
@@ -869,6 +872,7 @@ class VramResidentPool:
             group_size=group_size,
             pinned=pinned,
             acquire_in_flight=False,
+            replace=replace,
         )
 
     def linear(

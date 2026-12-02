@@ -29,6 +29,7 @@ import io
 import math
 import os
 from pathlib import Path
+import re
 import threading
 from time import perf_counter_ns
 from typing import Any
@@ -36,6 +37,22 @@ from typing import Any
 from vl.authority import PAGE_SIZE_BYTES, AuthorityRefusedError, PageSpace, advisory_file_lock
 from vl.canonical import CanonicalError, canonical_bytes, domain_digest, parse_strict_json, sha256_hex
 from vl.data_ground import MAX_WINDOW
+
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+
+
+def _expected_page_count(byte_length: int) -> int:
+    if byte_length == 0:
+        return 1
+    return (byte_length + PAGE_SIZE_BYTES - 1) // PAGE_SIZE_BYTES
+
+
+def _expected_page_len(byte_length: int, page_idx: int, page_count: int) -> int:
+    if byte_length == 0:
+        return 0
+    if page_idx == page_count - 1:
+        return byte_length - page_idx * PAGE_SIZE_BYTES
+    return PAGE_SIZE_BYTES
 
 
 def _pagespace_put_blob(page_space: PageSpace, raw: bytes) -> tuple[str, ...]:
@@ -45,86 +62,6 @@ def _pagespace_put_blob(page_space: PageSpace, raw: bytes) -> tuple[str, ...]:
         page_space.put_page(raw[off : off + PAGE_SIZE_BYTES])
         for off in range(0, len(raw), PAGE_SIZE_BYTES)
     )
-
-
-def _validated_blob_page_digests(digests: Sequence[str], byte_length: int) -> tuple[str, ...]:
-    """Validate the page manifest without reading or joining its payload."""
-    if type(byte_length) is not int or byte_length < 0:
-        raise ModelStateRefusedError("Blob byte_length must be a non-negative integer.")
-    refs = tuple(digests)
-    expected_pages = max(1, (byte_length + PAGE_SIZE_BYTES - 1) // PAGE_SIZE_BYTES)
-    if len(refs) != expected_pages:
-        raise ModelStateRefusedError(
-            f"CAS page manifest has {len(refs)} pages; expected {expected_pages} for {byte_length} bytes."
-        )
-    if any(
-        type(digest) is not str
-        or len(digest) != 64
-        or any(char not in "0123456789abcdef" for char in digest)
-        for digest in refs
-    ):
-        raise ModelStateRefusedError("CAS page manifest contains an invalid page digest.")
-    return refs
-
-
-def _pagespace_iter_blob(page_space: PageSpace, digests: Sequence[str], byte_length: int) -> Iterator[bytes]:
-    """Yield a blob one verified M1 page at a time, never assembling the full blob."""
-    refs = _validated_blob_page_digests(digests, byte_length)
-    remaining = byte_length
-    for index, page_digest in enumerate(refs):
-        page = page_space.get_page(page_digest)
-        expected_length = min(PAGE_SIZE_BYTES, remaining) if remaining else 0
-        if len(page) != expected_length:
-            raise ModelStateRefusedError(
-                f"CAS page {index} has length {len(page)}; expected {expected_length}."
-            )
-        if expected_length:
-            yield page
-        remaining -= expected_length
-    if remaining != 0:
-        raise ModelStateRefusedError("CAS page stream ended before the declared blob length.")
-
-
-def _pagespace_get_blob(page_space: PageSpace, digests: Sequence[str], byte_length: int) -> bytes:
-    """Compatibility helper for callers explicitly requiring full materialization."""
-    return b"".join(_pagespace_iter_blob(page_space, digests, byte_length))
-
-
-def _pagespace_read_blob_range(
-    page_space: PageSpace,
-    digests: Sequence[str],
-    byte_length: int,
-    offset: int,
-    length: int,
-) -> bytes:
-    """Read only the M1 pages intersecting a validated byte range."""
-    refs = _validated_blob_page_digests(digests, byte_length)
-    if type(offset) is not int or type(length) is not int or offset < 0 or length < 0:
-        raise ModelStateRefusedError("CAS range offset and length must be non-negative integers.")
-    if offset > byte_length or length > byte_length - offset:
-        raise ModelStateRefusedError("CAS range exceeds the declared blob length.")
-    if length == 0:
-        return b""
-
-    first_page = offset // PAGE_SIZE_BYTES
-    last_page = (offset + length - 1) // PAGE_SIZE_BYTES
-    result = bytearray()
-    for page_index in range(first_page, last_page + 1):
-        page = page_space.get_page(refs[page_index])
-        page_start = page_index * PAGE_SIZE_BYTES
-        expected_length = min(PAGE_SIZE_BYTES, byte_length - page_start)
-        if len(page) != expected_length:
-            raise ModelStateRefusedError(
-                f"CAS page {page_index} has length {len(page)}; expected {expected_length}."
-            )
-        local_start = max(0, offset - page_start)
-        local_end = min(expected_length, offset + length - page_start)
-        if local_end > local_start:
-            result.extend(page[local_start:local_end])
-
-    if len(result) != length:
-        raise ModelStateRefusedError("CAS range reconstruction returned an incomplete byte sequence.")
-    return bytes(result)
 
 _VALID_SCOPES: frozenset[str] = frozenset(
     {"COMPLETE", "PARTIAL_CAPTURE", "OBSERVED_RANGE", "VERIFIED_RANGE", "SYNTHETIC"}
@@ -668,6 +605,8 @@ def _observe_html(
         for key in ("href", "action", "formaction", "src", "method", "name", "id", "type", "role"):
             if key in attrs:
                 safe_meta[key] = attrs[key]
+        if "value" in attrs and attrs.get("type", "").strip().lower() != "password":
+            safe_meta["value"] = attrs["value"]
         units.append(
             ObservationUnit(
                 unit_id=str(node["id"]),
@@ -1608,8 +1547,11 @@ class ActiveStreamObserver:
             and math.isfinite(inspect_ratio)
             and math.isfinite(novelty_ratio)
             and 0.0 < settle_ratio < inspect_ratio < novelty_ratio
+            and novelty_ratio > 1.0
         ):
-            raise PerceptionError("Ratios must satisfy 0 < settle_ratio < inspect_ratio < novelty_ratio.")
+            raise PerceptionError(
+                "Ratios must satisfy 0 < settle_ratio < inspect_ratio < novelty_ratio and novelty_ratio > 1.0."
+            )
         if (
             isinstance(settle_after, bool)
             or not isinstance(settle_after, int)
@@ -1904,7 +1846,7 @@ class ModelStateTensorRef:
     def __post_init__(self) -> None:
         if type(self.name) is not str or not self.name.strip():
             raise ModelStateRefusedError("State tensor name must be a non-empty string.")
-        if self.dtype not in _DTYPE_BITS:
+        if type(self.dtype) is not str or self.dtype not in _DTYPE_BITS:
             raise ModelStateRefusedError(f"Unsupported state tensor dtype {self.dtype!r}.")
         dims = tuple(self.shape)
         if any(type(d) is not int or d < 0 for d in dims):
@@ -1919,24 +1861,15 @@ class ModelStateTensorRef:
             raise ModelStateRefusedError(
                 f"State tensor {self.name!r} dtype/shape byte length mismatch: expected {total_bits // 8}, got {self.byte_length}."
             )
-        if (
-            type(self.content_sha256) is not str
-            or len(self.content_sha256) != 64
-            or any(char not in "0123456789abcdef" for char in self.content_sha256)
-        ):
-            raise ModelStateRefusedError("State tensor content_sha256 must be a lowercase SHA-256 digest.")
-        if not isinstance(self.page_digests, (tuple, list)):
-            raise ModelStateRefusedError("State tensor page manifest must be a sequence.")
-        page_digests = tuple(self.page_digests)
-        expected_pages = max(1, (self.byte_length + PAGE_SIZE_BYTES - 1) // PAGE_SIZE_BYTES)
-        if len(page_digests) != expected_pages or any(
-            type(digest) is not str
-            or len(digest) != 64
-            or any(char not in "0123456789abcdef" for char in digest)
-            for digest in page_digests
-        ):
-            raise ModelStateRefusedError("State tensor page manifest is malformed or has the wrong page count.")
-        object.__setattr__(self, "page_digests", page_digests)
+        if type(self.content_sha256) is not str or _HEX64_RE.fullmatch(self.content_sha256) is None:
+            raise ModelStateRefusedError(f"State tensor {self.name!r} content_sha256 must be 64-char lowercase hex.")
+        digs = tuple(self.page_digests)
+        exp_pages = _expected_page_count(self.byte_length)
+        if len(digs) != exp_pages or any(type(d) is not str or _HEX64_RE.fullmatch(d) is None for d in digs):
+            raise ModelStateRefusedError(
+                f"State tensor {self.name!r} page_digests must contain {exp_pages} valid 64-char hex digests."
+            )
+        object.__setattr__(self, "page_digests", digs)
 
     @classmethod
     def from_bytes(
@@ -1986,8 +1919,8 @@ class ModelStateTensorRef:
             dtype=payload["dtype"],
             shape=tuple(payload["shape"]),
             byte_length=payload["byte_length"],
-            content_sha256=str(payload["content_sha256"]),
-            page_digests=tuple(str(d) for d in payload["page_digests"]),
+            content_sha256=payload["content_sha256"],
+            page_digests=tuple(payload["page_digests"]),
         )
 
 
@@ -2006,14 +1939,26 @@ class ModelStateSnapshotV2:
     runtime_cursor: Mapping[str, Any]
 
     def __post_init__(self) -> None:
-        if self.state_kind not in _VALID_STATE_KINDS:
+        if type(self.model_ground_digest) is not str or _HEX64_RE.fullmatch(self.model_ground_digest) is None:
+            raise ModelStateRefusedError("model_ground_digest must be a 64-char lowercase hex digest.")
+        if type(self.input_prefix_digest) is not str or _HEX64_RE.fullmatch(self.input_prefix_digest) is None:
+            raise ModelStateRefusedError("input_prefix_digest must be a 64-char lowercase hex digest.")
+        if type(self.sequence_id) is not str or not self.sequence_id.strip():
+            raise ModelStateRefusedError("sequence_id must be a non-empty string.")
+        if type(self.realizer_id) is not str or not self.realizer_id.strip():
+            raise ModelStateRefusedError("realizer_id must be a non-empty string.")
+        if type(self.state_kind) is not str or self.state_kind not in _VALID_STATE_KINDS:
             raise ModelStateRefusedError(f"Unsupported state_kind {self.state_kind!r}.")
-        if isinstance(self.position, bool) or not isinstance(self.position, int) or self.position < 0:
+        if type(self.position) is not int or self.position < 0:
             raise ModelStateRefusedError("position must be a non-negative integer.")
         if self.position == 0 and self.parent_snapshot_digest is not None:
             raise ModelStateRefusedError("Genesis snapshot (position=0) must have parent_snapshot_digest=None.")
-        if self.position > 0 and not self.parent_snapshot_digest:
-            raise ModelStateRefusedError("Non-genesis snapshot requires parent_snapshot_digest.")
+        if self.position > 0:
+            if (
+                type(self.parent_snapshot_digest) is not str
+                or _HEX64_RE.fullmatch(self.parent_snapshot_digest) is None
+            ):
+                raise ModelStateRefusedError("Non-genesis snapshot requires 64-char hex parent_snapshot_digest.")
         names = [t.name for t in self.tensors]
         if len(names) != len(set(names)):
             raise ModelStateRefusedError("Duplicate tensor names inside ModelStateSnapshotV2.")
@@ -2051,6 +1996,7 @@ class ModelStateSnapshotV2:
             "position": self.position,
             "realizer_id": self.realizer_id,
             "runtime_cursor": dict(self.runtime_cursor),
+            "schema": "vl.model-state-snapshot.v2",
             "sequence_id": self.sequence_id,
             "snapshot_digest": self.snapshot_digest,
             "state_kind": self.state_kind,
@@ -2066,22 +2012,30 @@ class ModelStateSnapshotV2:
             "position",
             "realizer_id",
             "runtime_cursor",
+            "schema",
             "sequence_id",
             "snapshot_digest",
             "state_kind",
             "tensors",
         }
-        if not isinstance(payload, Mapping) or set(payload.keys()) != expected:
+        if not isinstance(payload, Mapping):
             raise ModelStateRefusedError("Invalid ModelStateSnapshotV2 journal record.")
+        keys = set(payload.keys())
+        if keys != expected:
+            raise ModelStateRefusedError("Invalid ModelStateSnapshotV2 journal record fields.")
+        if payload["schema"] != "vl.model-state-snapshot.v2":
+            raise ModelStateRefusedError(f"Unsupported snapshot schema {payload['schema']!r}.")
         if not isinstance(payload["tensors"], list) or not isinstance(payload["runtime_cursor"], Mapping):
             raise ModelStateRefusedError("Malformed tensors or runtime_cursor in snapshot record.")
+        if type(payload["snapshot_digest"]) is not str or _HEX64_RE.fullmatch(payload["snapshot_digest"]) is None:
+            raise ModelStateRefusedError("Invalid snapshot_digest in ModelStateSnapshotV2 record.")
         snap = cls(
-            model_ground_digest=str(payload["model_ground_digest"]),
-            sequence_id=str(payload["sequence_id"]),
-            state_kind=str(payload["state_kind"]),
+            model_ground_digest=payload["model_ground_digest"],
+            sequence_id=payload["sequence_id"],
+            state_kind=payload["state_kind"],
             position=payload["position"],
-            input_prefix_digest=str(payload["input_prefix_digest"]),
-            realizer_id=str(payload["realizer_id"]),
+            input_prefix_digest=payload["input_prefix_digest"],
+            realizer_id=payload["realizer_id"],
             tensors=tuple(ModelStateTensorRef.from_dict(t) for t in payload["tensors"]),
             parent_snapshot_digest=payload["parent_snapshot_digest"],
             runtime_cursor=payload["runtime_cursor"],
@@ -2099,15 +2053,36 @@ class RestoredModelState:
         self._page_space = page_space
         self.tensors: dict[str, ModelStateTensorRef] = {t.name: t for t in snapshot.tensors}
 
+    def _fetch_verified_page(self, ref: ModelStateTensorRef, page_idx: int, page_count: int) -> bytes:
+        try:
+            page = self._page_space.get_page(ref.page_digests[page_idx])
+        except AuthorityRefusedError as exc:
+            if isinstance(exc, ModelStateRefusedError):
+                raise
+            raise ModelStateRefusedError(
+                f"CAS page integrity failure on state tensor {ref.name!r} page {page_idx}: {exc}"
+            ) from exc
+        exp_len = _expected_page_len(ref.byte_length, page_idx, page_count)
+        if len(page) != exp_len:
+            raise ModelStateRefusedError(
+                f"CAS page length mismatch on state tensor {ref.name!r} page {page_idx}: expected {exp_len}, got {len(page)}."
+            )
+        return page
+
     def verify_tensor(self, name: str) -> str:
-        """Verify the entire tensor digest while retaining only one page at a time."""
         ref = self.tensors[name]
-        digest = hashlib.sha256()
-        total = 0
-        for page in _pagespace_iter_blob(self._page_space, ref.page_digests, ref.byte_length):
-            digest.update(page)
-            total += len(page)
-        if total != ref.byte_length or digest.hexdigest() != ref.content_sha256:
+        page_count = _expected_page_count(ref.byte_length)
+        if len(ref.page_digests) != page_count:
+            raise ModelStateRefusedError(
+                f"CAS page count mismatch on state tensor {name!r}: expected {page_count}, got {len(ref.page_digests)}."
+            )
+        hasher = hashlib.sha256()
+        total_seen = 0
+        for p_idx in range(page_count):
+            page = self._fetch_verified_page(ref, p_idx, page_count)
+            hasher.update(page)
+            total_seen += len(page)
+        if total_seen != ref.byte_length or hasher.hexdigest() != ref.content_sha256:
             raise ModelStateRefusedError(f"CAS page integrity failure on state tensor {name!r}.")
         return ref.content_sha256
 
@@ -2115,11 +2090,12 @@ class RestoredModelState:
         return {name: self.verify_tensor(name) for name in sorted(self.tensors)}
 
     def read_tensor_range(self, name: str, offset: int, length: int) -> bytes:
+        r"""True $O(\text{length})$ bounded CAS range read: fetches ONLY the 4 KiB pages overlapping
+        `[offset, offset + length)` with per-page SHA-256 verification via `PageSpace.get_page`.
+        """
         if (
-            isinstance(offset, bool)
-            or not isinstance(offset, int)
-            or isinstance(length, bool)
-            or not isinstance(length, int)
+            type(offset) is not int
+            or type(length) is not int
             or length < 0
             or length > MAX_WINDOW
             or offset < 0
@@ -2128,33 +2104,66 @@ class RestoredModelState:
                 f"Bounded state read must satisfy 0 <= length <= {MAX_WINDOW} and offset >= 0."
             )
         ref = self.tensors[name]
-        if offset > ref.byte_length or length > ref.byte_length - offset:
+        if offset + length > ref.byte_length:
             raise ModelStateRefusedError(f"Range [{offset}, {offset + length}) exceeds tensor {name!r} length.")
-        # PageSpace validates each selected page's content address on load.
-        # Full-tensor digest validation is an explicit streaming operation via
-        # verify_tensor/verify_all; a bounded read must not read unrelated pages.
-        return _pagespace_read_blob_range(
-            self._page_space, ref.page_digests, ref.byte_length, offset, length
-        )
+        page_count = _expected_page_count(ref.byte_length)
+        if len(ref.page_digests) != page_count:
+            raise ModelStateRefusedError(
+                f"CAS page count mismatch on state tensor {name!r}: expected {page_count}, got {len(ref.page_digests)}."
+            )
+        if length == 0:
+            if ref.byte_length == 0:
+                _ = self._fetch_verified_page(ref, 0, page_count)
+            return b""
+        start_page = offset // PAGE_SIZE_BYTES
+        end_page = (offset + length - 1) // PAGE_SIZE_BYTES
+        parts: list[bytes] = []
+        for p_idx in range(start_page, end_page + 1):
+            page = self._fetch_verified_page(ref, p_idx, page_count)
+            page_start = p_idx * PAGE_SIZE_BYTES
+            slice_lo = max(0, offset - page_start)
+            slice_hi = min(len(page), offset + length - page_start)
+            parts.append(page[slice_lo:slice_hi])
+        out = b"".join(parts)
+        if len(out) != length:
+            raise ModelStateRefusedError(f"Short bounded range read on state tensor {name!r}.")
+        return out
 
     def iter_tensor_chunks(self, name: str, *, chunk_size: int = MAX_WINDOW) -> Iterator[bytes]:
-        """Stream chunks with bounded working memory, verifying the pages as read."""
-        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1 or chunk_size > MAX_WINDOW:
+        r"""Stream state tensor page-by-page in $O(\text{chunk\_size})$ RAM with running SHA-256 verification."""
+        if type(chunk_size) is not int or chunk_size < 1 or chunk_size > MAX_WINDOW:
             raise ModelStateRefusedError(f"chunk_size must lie in [1, {MAX_WINDOW}].")
         ref = self.tensors[name]
-        pending = bytearray()
-        for page in _pagespace_iter_blob(self._page_space, ref.page_digests, ref.byte_length):
-            cursor = 0
-            while cursor < len(page):
-                take = min(chunk_size - len(pending), len(page) - cursor)
-                pending.extend(page[cursor : cursor + take])
-                cursor += take
-                if len(pending) == chunk_size:
-                    chunk = bytes(pending)
-                    pending.clear()
-                    yield chunk
-        if pending:
-            yield bytes(pending)
+        page_count = _expected_page_count(ref.byte_length)
+        if len(ref.page_digests) != page_count:
+            raise ModelStateRefusedError(
+                f"CAS page count mismatch on state tensor {name!r}: expected {page_count}, got {len(ref.page_digests)}."
+            )
+
+        def _stream() -> Iterator[bytes]:
+            hasher = hashlib.sha256()
+            buf = bytearray()
+            total_seen = 0
+            for p_idx in range(page_count):
+                page = self._fetch_verified_page(ref, p_idx, page_count)
+                hasher.update(page)
+                total_seen += len(page)
+                buf.extend(page)
+                if p_idx < page_count - 1:
+                    while len(buf) >= chunk_size:
+                        yield bytes(buf[:chunk_size])
+                        del buf[:chunk_size]
+                else:
+                    if total_seen != ref.byte_length or hasher.hexdigest() != ref.content_sha256:
+                        raise ModelStateRefusedError(
+                            f"CAS content_sha256 mismatch while streaming state tensor {name!r}."
+                        )
+                    while buf:
+                        take = min(chunk_size, len(buf))
+                        yield bytes(buf[:take])
+                        del buf[:take]
+
+        return _stream()
 
 
 class CausalModelStateJournal:
@@ -2202,36 +2211,46 @@ class CausalModelStateJournal:
             new_offset = fh.tell()
         if raw_chunk and not raw_chunk.endswith(b"\n"):
             raise ModelStateRefusedError("Incomplete trailing line in CausalModelStateJournal.")
-        for raw_line in raw_chunk.splitlines():
-            if not raw_line.strip():
-                continue
+        staged: list[tuple[tuple[str, str, str], ModelStateSnapshotV2]] = []
+        staged_heads: dict[tuple[str, str, str], ModelStateSnapshotV2] = {
+            k: v[-1] for k, v in self._streams.items() if v
+        }
+        cur_chain_head = self._chain_head_digest
+        for raw_line in raw_chunk.split(b"\n")[:-1]:
+            if not raw_line or b"\r" in raw_line:
+                raise ModelStateRefusedError(
+                    "Invalid blank or non-LF (CR) framing in CausalModelStateJournal."
+                )
             try:
                 rec = parse_strict_json(raw_line)
             except CanonicalError as exc:
                 raise ModelStateRefusedError(f"Corrupted CausalModelStateJournal JSON record: {exc}") from exc
             if not isinstance(rec, Mapping) or rec.get("schema") != "vl.model-state-journal-entry.v2":
                 raise ModelStateRefusedError("Unsupported CausalModelStateJournal entry schema.")
-            if rec.get("prev_entry_digest") != self._chain_head_digest:
+            if rec.get("prev_entry_digest") != cur_chain_head:
                 raise ModelStateRefusedError("CausalModelStateJournal hash chain broken.")
             snap = ModelStateSnapshotV2.from_dict(rec["snapshot"])
             expected_entry_dg = domain_digest(
                 "vl.model-state-journal-entry.v2",
-                {"prev_entry_digest": self._chain_head_digest, "snapshot_digest": snap.snapshot_digest},
+                {"prev_entry_digest": cur_chain_head, "snapshot_digest": snap.snapshot_digest},
             )
             if rec.get("entry_digest") != expected_entry_dg:
                 raise ModelStateRefusedError("CausalModelStateJournal entry digest mismatch.")
             key = (snap.model_ground_digest, snap.sequence_id, snap.state_kind)
-            chain = self._streams.setdefault(key, [])
-            if not chain:
+            prev = staged_heads.get(key)
+            if prev is None:
                 if snap.position != 0 or snap.parent_snapshot_digest is not None:
                     raise ModelStateRefusedError("Corrupted genesis entry in CausalModelStateJournal.")
             else:
-                prev = chain[-1]
                 if snap.position != prev.position + 1 or snap.parent_snapshot_digest != prev.snapshot_digest:
                     raise ModelStateRefusedError("Corrupted lineage in CausalModelStateJournal.")
-            chain.append(snap)
+            staged.append((key, snap))
+            staged_heads[key] = snap
+            cur_chain_head = expected_entry_dg
+        for key, snap in staged:
+            self._streams.setdefault(key, []).append(snap)
             self._by_digest[snap.snapshot_digest] = snap
-            self._chain_head_digest = expected_entry_dg
+        self._chain_head_digest = cur_chain_head
         self._synced_offset = new_offset
 
     def _put_snapshot_locked(self, snapshot: ModelStateSnapshotV2, *, expected_head_digest: str | None) -> str:
@@ -2299,7 +2318,7 @@ class CausalModelStateJournal:
             chain = self._streams.get((model_ground_digest, sequence_id, state_kind))
             return chain[-1].snapshot_digest if chain else None
 
-    def restore(self, snapshot_digest: str) -> RestoredModelState:
+    def restore(self, snapshot_digest: str, *, verify: bool = True) -> RestoredModelState:
         with self._lock:
             if self._lock_path is not None:
                 with advisory_file_lock(self._lock_path):
@@ -2308,7 +2327,8 @@ class CausalModelStateJournal:
             if snap is None:
                 raise ModelStateRefusedError(f"Unknown snapshot_digest {snapshot_digest!r}.")
         restored = RestoredModelState(snap, self.page_space)
-        restored.verify_all()
+        if verify:
+            restored.verify_all()
         return restored
 
 
