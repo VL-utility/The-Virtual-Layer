@@ -263,3 +263,42 @@ def test_structural_execution_binds_parent_receipt_chain():
     )
     assert receipt["parent_receipt_digest"] == parent
     assert verify_structural_execution_receipt(receipt)["status"] == "PASS"
+
+def test_structural_execution_receipt_passes_independent_python_and_javascript_auditors(tmp_path):
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    observation, summary, refinement, capsule, path_result = _fixture()
+    receipt = compose_structural_execution(
+        execution_id="fixture.structural-execution.cross-audit",
+        observation=observation,
+        observer_summary=summary,
+        refinement_certificate=refinement,
+        capsule=capsule,
+        path_result=path_result,
+    )
+    workspace = Path(__file__).resolve().parents[1]
+    bundle_path = tmp_path / "structural-execution-receipt.json"
+    bundle_path.write_text(json.dumps(receipt, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+
+    py = subprocess.run(
+        [sys.executable, str(workspace / "verifiers" / "audit.py"), "--bundle", str(bundle_path)],
+        cwd=workspace,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    js = subprocess.run(
+        ["node", str(workspace / "verifiers" / "audit.mjs"), "--bundle", str(bundle_path)],
+        cwd=workspace,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    py_result = json.loads(py.stdout)
+    js_result = json.loads(js.stdout)
+    assert py_result["status"] == js_result["status"] == "PASS"
+    assert py_result["receipt_digest"] == js_result["receipt_digest"] == receipt["receipt_digest"]
+    assert py_result["result_capsule_digest"] == js_result["result_capsule_digest"]
