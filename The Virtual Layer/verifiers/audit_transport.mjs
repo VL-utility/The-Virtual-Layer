@@ -101,7 +101,7 @@ export function auditTransportExecutionAttestation(attestation, trustPolicy, opt
   }
   const peerId = str(c.peer_id, "peer_id");
   const peerPolicy = policy.trusted_peers[peerId];
-  exactKeys(peerPolicy, ["public_key_hex", "tls_cert_sha256", "allowed_hosts"], "peer trust entry");
+  exactKeys(peerPolicy, ["public_key_hex", "tls_cert_sha256", "allowed_hosts", "allowed_ports"], "peer trust entry");
   const peerPk = sha(c.public_key_hex, "peer public_key_hex");
   if (peerPolicy.public_key_hex !== peerPk) throw new AuditError("Peer signing key does not match trust anchor");
   if (c.request_id !== requestId || c.nonce !== nonce) throw new AuditError("Peer claim is not bound to this request and nonce");
@@ -141,6 +141,9 @@ export function auditTransportExecutionAttestation(attestation, trustPolicy, opt
   if (typeof t.pinned_ip !== "string" || net.isIP(t.pinned_ip) === 0) throw new AuditError("Observed pinned IP is malformed");
   uint(t.port, "transport.port");
   if (t.port > 65535) throw new AuditError("Observed port is outside TCP range");
+  if (!Array.isArray(peerPolicy.allowed_ports) || !peerPolicy.allowed_ports.includes(t.port)) {
+    throw new AuditError("Observed TCP port is not allowed for this peer");
+  }
   if (!Number.isSafeInteger(t.http_status) || t.http_status < 200 || t.http_status >= 300) {
     throw new AuditError("Non-success HTTP status cannot attest successful execution");
   }
