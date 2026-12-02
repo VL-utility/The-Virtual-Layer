@@ -534,8 +534,32 @@ def verify_structural_execution_receipt(
     }:
         raise StructuralExecutionError("observation source reference is malformed.")
     _require_digest(obs.get("digest"), "observation.digest")
-    _require_digest(source_ref.get("digest"), "observation.source_ref.digest")
-    _require_digest(source_ref.get("content_digest"), "observation.source_ref.content_digest")
+    source_ref_digest = _require_digest(source_ref.get("digest"), "observation.source_ref.digest")
+    source_content_digest = _require_digest(
+        source_ref.get("content_digest"), "observation.source_ref.content_digest"
+    )
+    for field in ("adapter", "source_id", "revision", "scope", "locator"):
+        _require_text(source_ref.get(field), f"observation.source_ref.{field}")
+    source_ref_payload = {
+        "adapter": source_ref["adapter"],
+        "byte_end": source_ref["byte_end"],
+        "byte_start": source_ref["byte_start"],
+        "digest": source_content_digest,
+        "locator": source_ref["locator"],
+        "revision": source_ref["revision"],
+        "scope": source_ref["scope"],
+        "source_id": source_ref["source_id"],
+    }
+    if source_ref_digest != domain_digest("vl.source-ref.v1", source_ref_payload):
+        raise StructuralExecutionError("observation source-reference digest mismatch.")
+    byte_start, byte_end = source_ref["byte_start"], source_ref["byte_end"]
+    if (byte_start is None) != (byte_end is None):
+        raise StructuralExecutionError("observation source byte bounds must be set together.")
+    if byte_start is not None and (
+        type(byte_start) is not int or byte_start < 0
+        or type(byte_end) is not int or byte_end < byte_start
+    ):
+        raise StructuralExecutionError("observation source byte bounds are invalid.")
     if not isinstance(obs.get("unit_ids"), list) or any(type(unit_id) is not str for unit_id in obs["unit_ids"]):
         raise StructuralExecutionError("observation unit_ids must be a list of strings.")
     if len(set(obs["unit_ids"])) != len(obs["unit_ids"]):
