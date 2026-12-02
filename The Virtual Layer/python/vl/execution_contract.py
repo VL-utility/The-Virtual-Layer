@@ -74,6 +74,7 @@ def _observation_evidence(observation: StructuralObservation) -> dict[str, Any]:
             "schema": "vl.source-ref.v1",
             "digest": source_ref_digest,
             "content_digest": source_content_digest,
+            "adapter": source_ref.adapter,
             "source_id": source_ref.source_id,
             "revision": source_ref.revision,
             "scope": source_ref.scope,
