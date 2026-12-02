@@ -78,5 +78,5 @@ jobs:
             tests/test_action_refinement.py \
             tests/test_observer_refinement.py \
             tests/test_structural_execution_contract.py \
-            tests/test_transport_execution_attestations.py \\
+            tests/test_transport_execution_attestations.py \
             tests/test_transport_execution_protocol.py
