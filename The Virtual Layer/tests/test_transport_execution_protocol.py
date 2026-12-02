@@ -21,7 +21,7 @@ from vl.external_bus import (
     ProceduralExternalSpaceMount,
     verify_attested_path_compute_receipt,
 )
-from vl.canonical import domain_digest
+from vl.canonical import domain_digest, ed25519_verify
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
 
@@ -91,6 +91,10 @@ def test_persistent_transport_identity_restart_sequence_and_rotation(tmp_path: P
     assert reopened_again.peer_id == peer_id
     assert reopened_again.public_key_hex == rotated["public_key_hex"]
     assert reopened_again.generation == 2
+    rotation_message = b"vl-stage10-3-key-rotation"
+    rotation_signature = reopened_again.keypair.sign(rotation_message)
+    assert ed25519_verify(rotated["public_key_hex"], rotation_message, rotation_signature)
+    assert not ed25519_verify(public_a, rotation_message, rotation_signature)
     assert reopened_again.next_sequence() == 5
 
 
