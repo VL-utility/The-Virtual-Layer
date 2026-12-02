@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -392,4 +393,38 @@ def test_registry_rejects_stale_forks_peer_removal_and_revocation_reactivation(t
             trusted_authority_id="ops-root-01",
             trusted_authority_public_key_hex=authority.public_key_hex,
             now_epoch_ms=NOW + 501,
+        )
+
+
+def test_registry_latest_detects_durable_head_metadata_tampering(tmp_path: Path):
+    authority, peer_key = _key(30), _key(31)
+    registry = _registry(
+        authority,
+        [_peer(peer_key, tls_pin=_pin("head-check"))],
+        version=1,
+        previous=None,
+        issued=NOW,
+    )
+    path = tmp_path / "tampered-head.sqlite3"
+    store = TransportTrustRegistryStore(path)
+    store.install(
+        registry,
+        trusted_authority_id="ops-root-01",
+        trusted_authority_public_key_hex=authority.public_key_hex,
+        now_epoch_ms=NOW + 1,
+    )
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "UPDATE registry_heads SET digest=? WHERE registry_id=?",
+            (_pin("wrong-head"), "vl-production-peers"),
+        )
+        connection.commit()
+
+    reopened = TransportTrustRegistryStore(path)
+    with pytest.raises(TransportTrustLifecycleError, match="head"):
+        reopened.latest(
+            "vl-production-peers",
+            trusted_authority_id="ops-root-01",
+            trusted_authority_public_key_hex=authority.public_key_hex,
+            now_epoch_ms=NOW + 2,
         )
