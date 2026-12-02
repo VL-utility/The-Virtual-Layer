@@ -503,25 +503,43 @@ def verify_structural_execution_receipt(
         raise StructuralExecutionError("Missing structural observation reference.")
     if not isinstance(observer, Mapping) or observer.get("schema") != STRUCTURAL_OBSERVER_EVIDENCE_SCHEMA:
         raise StructuralExecutionError("Missing structural observer evidence.")
+    if set(obs.keys()) != {"schema", "digest", "unit_ids", "source_ref"}:
+        raise StructuralExecutionError("observation reference has missing or unexpected fields.")
+    source_ref = obs.get("source_ref")
+    if not isinstance(source_ref, Mapping) or set(source_ref.keys()) != {
+        "schema", "digest", "content_digest", "source_id", "revision",
+        "scope", "locator", "byte_start", "byte_end",
+    }:
+        raise StructuralExecutionError("observation source reference is malformed.")
     _require_digest(obs.get("digest"), "observation.digest")
-    _require_digest(obs.get("source_ref", {}).get("digest"), "observation.source_ref.digest")
-    _require_digest(obs.get("source_ref", {}).get("content_digest"), "observation.source_ref.content_digest")
+    _require_digest(source_ref.get("digest"), "observation.source_ref.digest")
+    _require_digest(source_ref.get("content_digest"), "observation.source_ref.content_digest")
+    if not isinstance(obs.get("unit_ids"), list) or any(type(unit_id) is not str for unit_id in obs["unit_ids"]):
+        raise StructuralExecutionError("observation unit_ids must be a list of strings.")
+    if len(set(obs["unit_ids"])) != len(obs["unit_ids"]):
+        raise StructuralExecutionError("observation unit_ids must be unique.")
     if observation is not None and _observation_evidence(observation) != dict(obs):
         raise StructuralExecutionError("supplied observation does not match the committed observation reference.")
 
-    observer_body = {
-        "last_route": observer.get("last_route"),
-        "last_window_sha256": observer.get("last_window_sha256"),
-        "max_local_bytes": observer.get("max_local_bytes"),
-        "resident_bytes": observer.get("resident_bytes"),
-        "summary_digest": observer.get("summary_digest"),
-        "total_bytes_seen": observer.get("total_bytes_seen"),
-        "sequence": observer.get("sequence"),
-        "state_digest": observer.get("state_digest"),
+    if set(observer.keys()) != {
+        "schema", "last_route", "last_window_sha256", "max_local_bytes",
+        "resident_bytes", "summary_digest", "total_bytes_seen", "stream_id",
+        "sequence", "state_digest", "evidence_digest",
+    }:
+        raise StructuralExecutionError("observer evidence has missing or unexpected fields.")
+    observer_replay = _observer_evidence({
         "stream_id": observer.get("stream_id"),
-    }
+        "state_digest": observer.get("state_digest"),
+        "summary_digest": observer.get("summary_digest"),
+        "sequence": observer.get("sequence"),
+        "total_bytes_seen": observer.get("total_bytes_seen"),
+        "last_route": observer.get("last_route"),
+        "resident_bytes": observer.get("resident_bytes"),
+        "max_local_bytes": observer.get("max_local_bytes"),
+        "last_window_sha256": observer.get("last_window_sha256"),
+    })
     observer_digest = _require_digest(observer.get("evidence_digest"), "observer.evidence_digest")
-    if observer_digest != domain_digest(STRUCTURAL_OBSERVER_EVIDENCE_SCHEMA, observer_body):
+    if observer_replay != dict(observer):
         raise StructuralExecutionError("structural observer evidence digest mismatch.")
     if observer_summary is not None and _observer_evidence(observer_summary) != dict(observer):
         raise StructuralExecutionError("supplied observer summary does not match the committed observer evidence.")
@@ -530,8 +548,14 @@ def verify_structural_execution_receipt(
     if refinement is not None:
         if not isinstance(refinement, Mapping) or refinement.get("schema") != CERTIFICATE_SCHEMA:
             raise StructuralExecutionError("Malformed observer-refinement reference.")
+        if set(refinement.keys()) != {
+            "schema", "digest", "state_count", "coarse_sensor_names", "refined_sensor_names"
+        }:
+            raise StructuralExecutionError("refinement reference has missing or unexpected fields.")
         _require_digest(refinement.get("digest"), "refinement.digest")
-        _require_nonnegative_int(refinement.get("state_count"), "refinement.state_count")
+        state_count = _require_nonnegative_int(refinement.get("state_count"), "refinement.state_count")
+        if state_count != len(obs["unit_ids"]):
+            raise StructuralExecutionError("refinement state_count differs from the observation unit count.")
         if refinement_certificate is not None:
             expected_refinement = _refinement_evidence(
                 observation if observation is not None else _observation_proxy(obs),
@@ -547,9 +571,16 @@ def verify_structural_execution_receipt(
         "schema", "status", "result_capsule_digest", "output_digest", "refusal_reason"
     }:
         raise StructuralExecutionError("Malformed Structural Execution outcome.")
-    if outcome["schema"] != STRUCTURAL_OUTCOME_SCHEMA or outcome["status"] not in _VALID_STATUSES:
+    if (
+        outcome["schema"] != STRUCTURAL_OUTCOME_SCHEMA
+        or type(outcome["status"]) is not str
+        or outcome["status"] not in _VALID_STATUSES
+    ):
         raise StructuralExecutionError("Unsupported Structural Execution outcome.")
     status = outcome["status"]
+    prior_receipt_digest = receipt["parent_receipt_digest"]
+    if prior_receipt_digest is not None:
+        _require_digest(prior_receipt_digest, "parent_receipt_digest")
 
     if status == "COMPLETED":
         capsule_ref = receipt["capsule"]
@@ -558,6 +589,11 @@ def verify_structural_execution_receipt(
             raise StructuralExecutionError("COMPLETED receipt is missing capsule/path evidence.")
         if capsule_ref.get("schema") != CAPSULE_SCHEMA or path_ref.get("schema") != PATH_RECEIPT_SCHEMA:
             raise StructuralExecutionError("Capsule or path schema mismatch.")
+        if set(path_ref.keys()) != {
+            "schema", "pipeline_id", "receipt_digest", "input_digest",
+            "output_digest", "receipt", "input_payload", "output", "result_capsule_digest",
+        }:
+            raise StructuralExecutionError("path reference has missing or unexpected fields.")
         capsule_artifact = verify_key_state_capsule(capsule_ref.get("artifact", {}))
         if set(capsule_ref.keys()) != {"schema", "digest", "parent_digest", "substrate", "artifact", "source_anchor"}:
             raise StructuralExecutionError("input capsule reference has missing or unexpected fields.")
@@ -617,6 +653,8 @@ def verify_structural_execution_receipt(
             or navigation.get("to_capsule_digest") != result_capsule.capsule_digest
         ):
             raise StructuralExecutionError("path output does not prove a capsule-parent transition.")
+        if path_ref.get("result_capsule_digest") != result_capsule.capsule_digest:
+            raise StructuralExecutionError("path result capsule reference mismatch.")
         if capsule_ref.get("source_anchor") not in [anchor.to_dict() for anchor in capsule_artifact.external_anchors]:
             raise StructuralExecutionError("capsule source-anchor reference is not present in the capsule.")
         if outcome.get("status") != "COMPLETED" or outcome.get("refusal_reason") is not None:
@@ -625,8 +663,6 @@ def verify_structural_execution_receipt(
             raise StructuralExecutionError("outcome output digest mismatch.")
         if outcome.get("result_capsule_digest") != result_capsule.capsule_digest:
             raise StructuralExecutionError("outcome result capsule digest mismatch.")
-        if receipt["parent_receipt_digest"] is not None:
-            _require_digest(receipt["parent_receipt_digest"], "parent_receipt_digest")
         return {
             "execution_id": execution_id,
             "observation_digest": obs["digest"],
@@ -646,8 +682,6 @@ def verify_structural_execution_receipt(
     _require_text(outcome.get("refusal_reason"), "outcome.refusal_reason")
     if outcome.get("result_capsule_digest") is not None or outcome.get("output_digest") is not None:
         raise StructuralExecutionError("refusal/unresolved outcome cannot claim an output.")
-    if receipt["parent_receipt_digest"] is not None:
-        _require_digest(receipt["parent_receipt_digest"], "parent_receipt_digest")
     return {
         "execution_id": execution_id,
         "observation_digest": obs["digest"],
