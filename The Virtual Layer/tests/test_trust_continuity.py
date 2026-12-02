@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
@@ -370,3 +373,87 @@ def test_authority_journal_detects_hash_chain_tampering(tmp_path: Path):
     assert authority.verify() is False
     with pytest.raises(TrustContinuityError, match="integrity"):
         DurableTrustAuthority(membership, MEMBERS[0], tmp_path / MEMBERS[0])
+
+
+def test_independent_authority_prepare_and_commit_survive_real_process_exit(tmp_path: Path):
+    # Provision the independent signing identities and the membership snapshot
+    # in the parent process, then let separate child processes own every
+    # participant's prepare and commit operation.
+    identity_map = {
+        member: PersistentTransportIdentity(tmp_path / member / "identity")
+        for member in MEMBERS
+    }
+    membership = TrustContinuityMembership(
+        lineage_id="vl-process-boundary-lineage",
+        registry_id=REGISTRY_ID,
+        coordinator_id=MEMBERS[0],
+        member_ids=MEMBERS,
+        member_public_keys={member: identity.public_key_hex for member, identity in identity_map.items()},
+    )
+    registry = _registry(1, None, peers=[_peer(8)])
+    proposal = _proposal(membership, registry)
+    membership_path = tmp_path / "membership.json"
+    membership_path.write_text(json.dumps(membership.snapshot(), sort_keys=True), encoding="utf-8")
+
+    child = r"""
+import json, sys
+from pathlib import Path
+from vl.trust_continuity import (
+    DurableTrustAuthority, TrustContinuityMembership,
+    TrustContinuityProposal, TrustPrepareCertificate,
+)
+request = json.loads(sys.stdin.read())
+membership = TrustContinuityMembership.from_snapshot(request["membership"])
+authority = DurableTrustAuthority(membership, request["member"], request["data_dir"])
+proposal = TrustContinuityProposal.from_snapshot(request["proposal"])
+if request["operation"] == "prepare":
+    result = authority.prepare(proposal).snapshot()
+elif request["operation"] == "commit":
+    certificate = TrustPrepareCertificate.from_snapshot(request["certificate"])
+    result = authority.commit(proposal, certificate).snapshot()
+else:
+    raise SystemExit("unknown child operation")
+sys.stdout.write(json.dumps(result, sort_keys=True))
+"""
+
+    def invoke(member: str, operation: str, certificate: dict | None = None) -> dict:
+        request = {
+            "membership": membership.snapshot(),
+            "member": member,
+            "data_dir": str(tmp_path / member),
+            "operation": operation,
+            "proposal": proposal.snapshot(),
+            "certificate": certificate,
+        }
+        completed = subprocess.run(
+            [sys.executable, "-c", child],
+            input=json.dumps(request, sort_keys=True),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        return json.loads(completed.stdout)
+
+    votes = tuple(TrustContinuityCoordinator.__module__ and [
+        # Round-tripping through the public schema ensures child output is
+        # treated as untrusted serialized protocol data.
+        __import__("vl.trust_continuity", fromlist=["TrustPrepareVote"]).TrustPrepareVote.from_snapshot(
+            invoke(member, "prepare")
+        )
+        for member in MEMBERS
+    ])
+    certificate = TrustPrepareCertificate(membership.digest, proposal.digest, votes)
+    _ = [invoke(member, "commit", certificate.snapshot()) for member in MEMBERS]
+
+    # Every child has exited. A fresh parent-side object graph must reconstruct
+    # the same current head solely from the three independent durable journals.
+    reopened = {
+        member: DurableTrustAuthority(membership, member, tmp_path / member)
+        for member in MEMBERS
+    }
+    coordinator = TrustContinuityCoordinator(membership, reopened)
+    proof = coordinator.latest_proof()
+    assert proof is not None
+    assert proof.proposal.digest == proposal.digest
+    assert coordinator.high_water() == (1, registry["registry_digest"])
