@@ -229,7 +229,6 @@ class TrustPrepareVote:
         _sha(self.membership_digest, "vote membership_digest")
         _sha(self.proposal_digest, "vote proposal_digest")
         _uint(self.authority_sequence, "vote authority_sequence", minimum=1)
-        _sha(self.signature_hex, "vote signature_hex") if len(str(self.signature_hex)) == 64 else None
         if type(self.signature_hex) is not str or len(self.signature_hex) != 128 or any(
             ch not in "0123456789abcdef" for ch in self.signature_hex
         ):
@@ -993,24 +992,10 @@ class TrustContinuityCoordinator:
 
         votes: dict[str, TrustPrepareVote] = {}
         failures: dict[str, str] = {}
-        for member, authority in self.authorities.items():
-            try:
-                vote = authority.prepare(proposal)
-                _verify_vote(vote, proposal, self.membership)
-                votes[member] = vote
-            except (TrustContinuityError, OSError, sqlite3.Error) as exc:
-                failures[member] = str(exc)
-        if (
-            len(votes) < int(self.membership.quorum_size)
-            or self.membership.coordinator_id not in votes
-        ):
-            raise TrustContinuityError(
-                "Trust registry lacks a strict-majority prepare quorum"
-                + (f": {failures}" if failures else "")
-            )
 
         # A partial commit must resume with its original certificate, never a
-        # newly enlarged or reordered vote set.
+        # newly enlarged vote set. Discover it before asking non-certificate
+        # members to prepare, otherwise their unused votes could strand a slot.
         stored: TrustPrepareCertificate | None = None
         for authority in self.authorities.values():
             try:
@@ -1021,10 +1006,30 @@ class TrustContinuityCoordinator:
                 if stored is not None and candidate.snapshot() != stored.snapshot():
                     raise TrustContinuityError("Authorities disagree on the certificate for a partially committed proposal.")
                 stored = candidate
-        certificate = stored or TrustPrepareCertificate(
-            self.membership.digest, proposal.digest, tuple(votes[m] for m in sorted(votes))
-        )
-        _verify_certificate(certificate, proposal, self.membership)
+
+        if stored is not None:
+            certificate = stored
+            _verify_certificate(certificate, proposal, self.membership)
+        else:
+            for member, authority in self.authorities.items():
+                try:
+                    vote = authority.prepare(proposal)
+                    _verify_vote(vote, proposal, self.membership)
+                    votes[member] = vote
+                except (TrustContinuityError, OSError, sqlite3.Error) as exc:
+                    failures[member] = str(exc)
+            if (
+                len(votes) < int(self.membership.quorum_size)
+                or self.membership.coordinator_id not in votes
+            ):
+                raise TrustContinuityError(
+                    "Trust registry lacks a strict-majority prepare quorum"
+                    + (f": {failures}" if failures else "")
+                )
+            certificate = TrustPrepareCertificate(
+                self.membership.digest, proposal.digest, tuple(votes[m] for m in sorted(votes))
+            )
+            _verify_certificate(certificate, proposal, self.membership)
 
         decisions: dict[str, TrustCommitDecision] = {}
         for member in certificate.votes:
