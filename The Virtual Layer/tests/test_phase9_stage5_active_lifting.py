@@ -319,7 +319,7 @@ def test_causal_model_state_page_manifest_rejects_missing_or_extra_pages() -> No
     tensor = ModelStateTensorRef.from_bytes("empty", "U8", (0,), b"", PageSpace())
     with pytest.raises(ModelStateRefusedError, match="page_digests"):
         replace(tensor, page_digests=())
-    with pytest.raises(ModelStateRefusedError, match="page manifest"):
+    with pytest.raises(ModelStateRefusedError, match="page_digests"):
         replace(tensor, page_digests=tensor.page_digests * 2)
 
 
