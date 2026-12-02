@@ -247,7 +247,7 @@ def test_replay_ledger_survives_restart_and_advances_both_sequences(tmp_path: Pa
     assert result["replay_protected"] is True
 
     reopened = AttestationReplayStore(tmp_path / "attestation-replay.sqlite3")
-    with pytest.raises(TransportAttestationError, match="replay|UNIQUE"):
+    with pytest.raises(TransportAttestationError, match="(?i)replay|unique"):
         reopened.accept(
             attestation,
             trusted_reporters=policy["trusted_reporters"],
