@@ -119,11 +119,6 @@ def test_live_daemon_path_hop_requires_and_verifies_peer_execution_attestation(t
         ssl_keyfile=key_path,
     )
 
-    client_runtime = VLDaemonRuntime(
-        tmp_path / "client-runtime",
-        tls_ca_file=ca_path,
-        require_remote_attestations=True,
-    )
     peer_url = peer_server.start_background()
     peer_pin = peer_runtime.transport_tls_cert_sha256
     parsed = urlparse(peer_url)
@@ -136,8 +131,12 @@ def test_live_daemon_path_hop_requires_and_verifies_peer_execution_attestation(t
         "allowed_hosts": ["127.0.0.1"],
         "allowed_ports": [parsed.port],
     }
-    client_runtime.trusted_execution_peers[peer_runtime.transport_identity.peer_id] = trust_entry
-    client_runtime.path_fabric.trusted_peers[peer_runtime.transport_identity.peer_id] = trust_entry
+    client_runtime = VLDaemonRuntime(
+        tmp_path / "client-runtime",
+        tls_ca_file=ca_path,
+        trusted_execution_peers={peer_runtime.transport_identity.peer_id: trust_entry},
+        require_remote_attestations=True,
+    )
 
     try:
         result = client_runtime.execute_path_compute(
@@ -155,7 +154,19 @@ def test_live_daemon_path_hop_requires_and_verifies_peer_execution_attestation(t
                             "space_id": "remote-shard",
                             "chunk_bytes": 512,
                         },
-                    }
+                    },
+                    {
+                        "peer_url": peer_url,
+                        "peer_id": peer_runtime.transport_identity.peer_id,
+                        "auth_token": "stage10-3-peer-token",
+                        "require_attestation": True,
+                        "hop_id": "remote-xor-2",
+                        "stage": {
+                            "op": "word_xor_checksum",
+                            "space_id": "remote-shard",
+                            "chunk_bytes": 512,
+                        },
+                    },
                 ],
             }
         )
@@ -163,8 +174,9 @@ def test_live_daemon_path_hop_requires_and_verifies_peer_execution_attestation(t
         assert result["receipt"]["schema"] == "vl.path-compute-receipt.v1"
         assert result["attested_receipt"]["schema"] == ATTESTED_PATH_RECEIPT_SCHEMA
         assert result["attested_verification"]["status"] == "PASS"
-        assert result["attested_verification"]["attestations_verified"] == 1
-        assert result["attested_verification"]["remote_hop_indices"] == [0]
+        assert result["attested_verification"]["attestations_verified"] == 2
+        assert result["attested_verification"]["remote_hop_indices"] == [0, 1]
+        assert result["output"]["bytes_folded"] == 2 * 8192
 
         attestation = result["attested_receipt"]["attestations"][0]["attestation"]
         claim = attestation["peer_claim"]
@@ -176,12 +188,15 @@ def test_live_daemon_path_hop_requires_and_verifies_peer_execution_attestation(t
         )
         assert claim["parent_capsule_digest"] is None
         assert claim["result_capsule_digest"] is None
+        second_claim = result["attested_receipt"]["attestations"][1]["attestation"]["peer_claim"]
+        assert second_claim["sequence"] == claim["sequence"] + 1
+        assert second_claim["hop_index"] == 1
 
         verified_again = verify_attested_path_compute_receipt(
             result["attested_receipt"],
             trusted_reporters=client_runtime.path_fabric.trusted_reporters,
             trusted_peers=client_runtime.path_fabric.trusted_peers,
-            expected_remote_hop_indices=[0],
+            expected_remote_hop_indices=[0, 1],
         )
         assert verified_again["status"] == "PASS"
 
@@ -201,7 +216,7 @@ def test_live_daemon_path_hop_requires_and_verifies_peer_execution_attestation(t
                 str(WORKSPACE_ROOT / "verifiers" / "audit_attested_path.py"),
                 "--bundle", str(bundle_path),
                 "--trust-policy", str(trust_path),
-                "--expected-remote-hop-indices", "0",
+                "--expected-remote-hop-indices", "0,1",
             ],
             check=True,
             capture_output=True,
@@ -216,7 +231,7 @@ def test_live_daemon_path_hop_requires_and_verifies_peer_execution_attestation(t
                 str(WORKSPACE_ROOT / "verifiers" / "audit_attested_path.mjs"),
                 "--bundle", str(bundle_path),
                 "--trust-policy", str(trust_path),
-                "--expected-remote-hop-indices", "0",
+                "--expected-remote-hop-indices", "0,1",
             ],
             check=True,
             capture_output=True,
@@ -236,7 +251,7 @@ def test_live_daemon_path_hop_requires_and_verifies_peer_execution_attestation(t
                 tampered,
                 trusted_reporters=client_runtime.path_fabric.trusted_reporters,
                 trusted_peers=client_runtime.path_fabric.trusted_peers,
-                expected_remote_hop_indices=[0],
+                expected_remote_hop_indices=[0, 1],
             )
 
         # A changed trust anchor refuses the same otherwise valid receipt.
@@ -251,7 +266,7 @@ def test_live_daemon_path_hop_requires_and_verifies_peer_execution_attestation(t
                 result["attested_receipt"],
                 trusted_reporters=client_runtime.path_fabric.trusted_reporters,
                 trusted_peers=wrong_trust,
-                expected_remote_hop_indices=[0],
+                expected_remote_hop_indices=[0, 1],
             )
 
         # The same nonce cannot be replayed at the receiving daemon after restart.
