@@ -79,6 +79,24 @@ def _exact(value: Any, fields: set[str], name: str) -> Mapping[str, Any]:
     return value
 
 
+def _freeze_json(value: Any) -> Any:
+    """Recursively detach and freeze a canonical JSON-compatible value."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze_json(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_json(item) for item in value)
+    return value
+
+
+def _thaw_json(value: Any) -> Any:
+    """Return a detached plain JSON tree from recursively frozen proposal data."""
+    if isinstance(value, Mapping):
+        return {key: _thaw_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw_json(item) for item in value]
+    return value
+
+
 def _sig_message(domain: str, payload_digest: str) -> bytes:
     return canonical_bytes({"domain": domain, "payload_digest": payload_digest})
 
@@ -195,7 +213,13 @@ class TrustContinuityProposal:
         _text(self.proposer_id, "proposal proposer_id")
         if not isinstance(self.registry_document, Mapping):
             raise TrustContinuityError("proposal registry_document must be a mapping.")
-        object.__setattr__(self, "registry_document", MappingProxyType(dict(self.registry_document)))
+        try:
+            detached = parse_strict_json(canonical_bytes(dict(self.registry_document)))
+        except (TypeError, ValueError) as exc:
+            raise TrustContinuityError("proposal registry_document is not canonical JSON data.") from exc
+        if not isinstance(detached, Mapping):
+            raise TrustContinuityError("proposal registry_document must decode to an object.")
+        object.__setattr__(self, "registry_document", _freeze_json(detached))
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -207,7 +231,7 @@ class TrustContinuityProposal:
             "predecessor_registry_digest": self.predecessor_registry_digest,
             "registry_digest": self.registry_digest,
             "proposer_id": self.proposer_id,
-            "registry_document": dict(self.registry_document),
+            "registry_document": _thaw_json(self.registry_document),
         }
 
     @property
@@ -581,21 +605,30 @@ class DurableTrustAuthority:
         ):
             raise TrustContinuityError("Proposal does not match this authority's fixed membership.")
         try:
-            issued_at = proposal.registry_document.get("issued_at_epoch_ms")
+            registry_document = _thaw_json(proposal.registry_document)
+            issued_at = registry_document.get("issued_at_epoch_ms")
             verified = verify_signed_trust_registry(
-                proposal.registry_document,
+                registry_document,
                 trusted_authority_id=self.membership.registry_authority_id,
                 trusted_authority_public_key_hex=self.membership.registry_authority_public_key_hex,
                 now_epoch_ms=None if require_current_registry else issued_at,
             )
         except (TransportTrustLifecycleError, TypeError, ValueError) as exc:
             raise TrustContinuityError(f"Registry document is not valid under the pinned registry authority: {exc}") from exc
+        expected_predecessor = (
+            self.membership.genesis_registry_digest
+            if proposal.generation == 1
+            else verified["previous_registry_digest"]
+        )
         if (
             verified["registry_id"] != proposal.registry_id
             or verified["version"] != proposal.generation
             or verified["registry_digest"] != proposal.registry_digest
+            or proposal.predecessor_registry_digest != expected_predecessor
         ):
-            raise TrustContinuityError("Proposal registry document does not match its signed registry coordinates.")
+            raise TrustContinuityError(
+                "Proposal registry document does not match its signed registry coordinates or predecessor."
+            )
 
     def _replay(self, conn: sqlite3.Connection) -> dict[str, Any]:
         rows = conn.execute(
