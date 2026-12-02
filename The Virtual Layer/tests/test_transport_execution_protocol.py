@@ -185,6 +185,47 @@ def test_live_daemon_path_hop_requires_and_verifies_peer_execution_attestation(t
         )
         assert verified_again["status"] == "PASS"
 
+        # Independent offline Python and Node auditors must agree on the composed path artifact.
+        trust_policy = {
+            "schema": "vl.transport-trust-policy.v1",
+            "trusted_reporters": client_runtime.path_fabric.trusted_reporters,
+            "trusted_peers": client_runtime.path_fabric.trusted_peers,
+        }
+        bundle_path = tmp_path / "attested-path.json"
+        trust_path = tmp_path / "transport-trust.json"
+        bundle_path.write_text(json.dumps(result["attested_receipt"], sort_keys=True), encoding="utf-8")
+        trust_path.write_text(json.dumps(trust_policy, sort_keys=True), encoding="utf-8")
+        py_audit = subprocess.run(
+            [
+                sys.executable,
+                str(WORKSPACE_ROOT / "verifiers" / "audit_attested_path.py"),
+                "--bundle", str(bundle_path),
+                "--trust-policy", str(trust_path),
+                "--expected-remote-hop-indices", "0",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        node_bin = shutil.which("node")
+        assert node_bin is not None
+        js_audit = subprocess.run(
+            [
+                node_bin,
+                str(WORKSPACE_ROOT / "verifiers" / "audit_attested_path.mjs"),
+                "--bundle", str(bundle_path),
+                "--trust-policy", str(trust_path),
+                "--expected-remote-hop-indices", "0",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        assert json.loads(py_audit.stdout) == json.loads(js_audit.stdout)
+        assert json.loads(py_audit.stdout)["status"] == "PASS"
+
         # Recomputing the outer bundle digest cannot make a modified peer signature valid.
         tampered = json.loads(json.dumps(result["attested_receipt"]))
         tampered["attestations"][0]["attestation"]["peer_claim"]["output_digest"] = "f" * 64
