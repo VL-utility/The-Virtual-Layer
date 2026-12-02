@@ -13,6 +13,7 @@ Owns one durable local workspace (`--data-dir`) uniting Wedge A and Wedge B:
 from __future__ import annotations
 
 import base64
+import hashlib
 from collections.abc import Callable, Mapping, Sequence
 import hmac
 import http.client
@@ -34,6 +35,13 @@ from typing import Any
 
 from vl.accel import BRIDGE
 from vl.authority import AuthorityRefusedError, EffectLedger, ReceiverHypervisor, advisory_file_lock
+from vl.attestation import (
+    AttestationReplayStore,
+    TransportAttestationError,
+    build_remote_hop_receipt,
+    build_signed_remote_hop_execution_claim,
+)
+from vl.attestation_identity import PersistentTransportIdentity
 from vl.canonical import CanonicalError, domain_digest, parse_strict_json
 from vl.capsule import CapsuleError
 from vl.external_bus import (
@@ -102,6 +110,8 @@ class VLDaemonRuntime:
         tls_ca_file: str | Path | None = None,
         tls_client_certfile: str | Path | None = None,
         tls_client_keyfile: str | Path | None = None,
+        trusted_execution_peers: Mapping[str, Mapping[str, Any]] | None = None,
+        require_remote_attestations: bool = False,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -112,6 +122,15 @@ class VLDaemonRuntime:
         self.tls_ca_file = tls_ca_file
         self.tls_client_certfile = tls_client_certfile
         self.tls_client_keyfile = tls_client_keyfile
+        if type(require_remote_attestations) is not bool:
+            raise ValueError("require_remote_attestations must be boolean.")
+        self.require_remote_attestations = require_remote_attestations
+        self.transport_identity = PersistentTransportIdentity(self.data_dir / "transport_identity")
+        self.transport_replay_store = AttestationReplayStore(self.data_dir / "transport_attestations.sqlite3")
+        self.trusted_execution_peers: dict[str, dict[str, Any]] = {
+            str(k): dict(v) for k, v in (trusted_execution_peers or {}).items()
+        }
+        self.transport_tls_cert_sha256: str | None = None
 
         self.page_space = DiskPageSpace(self.data_dir / "pagespace")
         self.memory = PersistentStructuralMemory(self.data_dir / "memory", page_space=self.page_space)
@@ -138,6 +157,11 @@ class VLDaemonRuntime:
             ca_file=self.tls_ca_file,
             client_certfile=self.tls_client_certfile,
             client_keyfile=self.tls_client_keyfile,
+            transport_identity=self.transport_identity,
+            trusted_reporters={self.transport_identity.peer_id: self.transport_identity.public_key_hex},
+            trusted_peers=self.trusted_execution_peers,
+            replay_store=self.transport_replay_store,
+            require_remote_attestations=self.require_remote_attestations,
         )
         self.router = VLRouter(
             page_space=self.page_space,
