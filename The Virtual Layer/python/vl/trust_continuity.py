@@ -1025,7 +1025,7 @@ class TrustContinuityCoordinator:
                     vote = authority.prepare(proposal)
                     _verify_vote(vote, proposal, self.membership)
                     votes[member] = vote
-                except (TrustContinuityError, OSError, sqlite3.Error) as exc:
+                except (AuthorityRefusedError, OSError, sqlite3.Error) as exc:
                     failures[member] = str(exc)
             if (
                 len(votes) < int(self.membership.quorum_size)
