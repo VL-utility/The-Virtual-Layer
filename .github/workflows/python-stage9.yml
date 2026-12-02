@@ -1,0 +1,41 @@
+name: Python Stage 9 Verification
+
+on:
+  push:
+    paths:
+      - "The Virtual Layer/**"
+      - ".github/workflows/python-stage9.yml"
+  pull_request:
+    paths:
+      - "The Virtual Layer/**"
+      - ".github/workflows/python-stage9.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  phase9:
+    name: Phase 9 perception and model-state contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: "The Virtual Layer/pyproject.toml"
+
+      - name: Install test dependencies
+        working-directory: "The Virtual Layer"
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[numeric,dev]"
+
+      - name: Run Stage 9 verification suite
+        working-directory: "The Virtual Layer"
+        run: python -W error::RuntimeWarning -W error::SyntaxWarning -m pytest -q tests/test_phase9_stage5_active_lifting.py tests/test_action_refinement.py tests/test_observer_refinement.py
