@@ -68,7 +68,10 @@ does not need to trust only the most recent transition.
 The caller must supply the correct observed signing-sequence high-water when
 building the transition. The peer's `AttestationReplayStore` remains the
 online source of replay admission and must retain its state across this
-rotation. A transition record is not permission to reset that database.
+rotation. The Stage 10.3 claim verifier and both standalone transport auditors
+also consume the projected `sequence_floor` and `last_sequence`: a signed
+claim below either bound is refused before replay-ledger admission. A transition
+record is not permission to reset that database.
 
 ## Signed trust registry
 
