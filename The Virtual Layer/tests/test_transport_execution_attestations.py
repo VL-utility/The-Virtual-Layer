@@ -259,17 +259,8 @@ def test_replay_ledger_survives_restart_and_advances_both_sequences(tmp_path: Pa
 
     next_attestation, next_policy = _fixture(sequence=2)
     next_attestation["nonce"] = "d" * 64
-    next_body = {k: v for k, v in next_attestation.items() if k not in ("attestation_digest", "signature_hex", "signature_scheme")}
-    from vl.canonical import canonical_bytes, domain_digest
-    next_digest = domain_digest("vl.transport-execution-attestation.v1", next_body)
-    next_attestation["attestation_digest"] = next_digest
-    next_attestation["signature_hex"] = Ed25519Keypair.from_seed(bytes.fromhex("11" * 32)).sign(
-        canonical_bytes({
-            "attestation_digest": next_digest,
-            "domain": "vl.transport-execution-attestation.sig.v1",
-        })
-    )
     next_attestation["peer_claim"]["nonce"] = "d" * 64
+    from vl.canonical import canonical_bytes, domain_digest
     claim_body = {
         k: v for k, v in next_attestation["peer_claim"].items()
         if k not in ("claim_digest", "signature_hex", "signature_scheme")
@@ -278,6 +269,18 @@ def test_replay_ledger_survives_restart_and_advances_both_sequences(tmp_path: Pa
     next_attestation["peer_claim"]["claim_digest"] = claim_digest
     next_attestation["peer_claim"]["signature_hex"] = Ed25519Keypair.from_seed(bytes.fromhex("22" * 32)).sign(
         canonical_bytes({"claim_digest": claim_digest, "domain": "vl.transport-execution-claim.sig.v1"})
+    )
+    next_body = {
+        k: v for k, v in next_attestation.items()
+        if k not in ("attestation_digest", "signature_hex", "signature_scheme")
+    }
+    next_digest = domain_digest("vl.transport-execution-attestation.v1", next_body)
+    next_attestation["attestation_digest"] = next_digest
+    next_attestation["signature_hex"] = Ed25519Keypair.from_seed(bytes.fromhex("11" * 32)).sign(
+        canonical_bytes({
+            "attestation_digest": next_digest,
+            "domain": "vl.transport-execution-attestation.sig.v1",
+        })
     )
     result2 = reopened.accept(
         next_attestation,
