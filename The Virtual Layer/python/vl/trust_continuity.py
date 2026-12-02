@@ -20,6 +20,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
+from types import MappingProxyType
 from typing import Any
 
 from vl.attestation_identity import PersistentTransportIdentity, TransportIdentityError
@@ -118,7 +119,7 @@ class TrustContinuityMembership:
         if selected > len(members) or 2 * selected <= len(members):
             raise TrustContinuityError("quorum_size must satisfy 2q > N and q <= N.")
         object.__setattr__(self, "member_ids", members)
-        object.__setattr__(self, "member_public_keys", keys)
+        object.__setattr__(self, "member_public_keys", MappingProxyType(keys))
         object.__setattr__(self, "quorum_size", selected)
 
     def snapshot(self) -> dict[str, Any]:
@@ -562,6 +563,7 @@ class DurableTrustAuthority:
         previous = _GENESIS_EVENT_HASH
         prepared: dict[int, tuple[TrustContinuityProposal, TrustPrepareVote]] = {}
         committed: dict[int, tuple[TrustContinuityProposal, TrustPrepareCertificate, TrustCommitDecision]] = {}
+        last_authority_sequence = 0
         for expected_seq, row in enumerate(rows, start=1):
             sequence, previous_hash, event_raw, event_hash = row
             if int(sequence) != expected_seq or str(previous_hash) != previous:
@@ -591,6 +593,9 @@ class DurableTrustAuthority:
                 ):
                     raise TrustContinuityError("Journaled prepare vote has invalid member/proposal binding.")
                 _verify_vote(vote, proposal, self.membership)
+                if vote.authority_sequence <= last_authority_sequence:
+                    raise TrustContinuityError("Authority signing sequence moved backward within its journal.")
+                last_authority_sequence = vote.authority_sequence
                 head_generation = max(committed, default=0)
                 head_digest = (
                     committed[head_generation][0].registry_digest
@@ -616,6 +621,9 @@ class DurableTrustAuthority:
                 if local_votes.get(self.member_id) != prepared_item[1]:
                     raise TrustContinuityError("Commit certificate omits or changes this authority's durable prepare vote.")
                 _verify_decision(decision, proposal, certificate, self.membership)
+                if decision.authority_sequence <= last_authority_sequence:
+                    raise TrustContinuityError("Authority signing sequence moved backward within its journal.")
+                last_authority_sequence = decision.authority_sequence
                 head_generation = max(committed, default=0)
                 head_digest = (
                     committed[head_generation][0].registry_digest
@@ -900,7 +908,7 @@ class TrustContinuityCoordinator:
             try:
                 snapshot = authority.read_head()
                 state = _verify_head_snapshot(snapshot, membership=self.membership)
-            except (TrustContinuityError, OSError, sqlite3.Error):
+            except (AuthorityRefusedError, OSError, sqlite3.Error):
                 continue
             if state[4] is not None and state[4].member_id != member_id:
                 continue
@@ -1000,7 +1008,7 @@ class TrustContinuityCoordinator:
         for authority in self.authorities.values():
             try:
                 candidate = authority.stored_certificate(proposal)
-            except (TrustContinuityError, OSError, sqlite3.Error):
+            except (AuthorityRefusedError, OSError, sqlite3.Error):
                 continue
             if candidate is not None:
                 if stored is not None and candidate.snapshot() != stored.snapshot():
@@ -1040,7 +1048,7 @@ class TrustContinuityCoordinator:
                 decision = authority.commit(proposal, certificate)
                 _verify_decision(decision, proposal, certificate, self.membership)
                 decisions[member.member_id] = decision
-            except (TrustContinuityError, OSError, sqlite3.Error) as exc:
+            except (AuthorityRefusedError, OSError, sqlite3.Error) as exc:
                 failures[member.member_id] = str(exc)
         if len(decisions) < int(self.membership.quorum_size):
             raise TrustContinuityError(
