@@ -537,7 +537,8 @@ class DurableTrustAuthority:
         if not existed and os.name != "nt":
             os.chmod(self.path, 0o600)
         # Opening a participant is a verification operation, never an implicit repair.
-        self.verify()
+        if not self.verify():
+            raise TrustContinuityError("Authority journal failed integrity verification.")
 
     def _connect(self) -> sqlite3.Connection:
         if self.path.is_symlink():
