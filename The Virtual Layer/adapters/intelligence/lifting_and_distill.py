@@ -16,8 +16,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass
-import http.client
 import math
+from pathlib import Path
 import re
 import ssl
 from typing import Any
@@ -30,6 +30,7 @@ from vl.authority import PAGE_SIZE_BYTES, AuthorityRefusedError, EffectLedger, P
 from vl.canonical import canonical_bytes, domain_digest, parse_strict_json, sha256_hex
 from vl.ground import NavigationCostVector
 from vl.hankel import HankelPredictiveLaw, learn_hankel_predictive_law
+from vl.net_guard import PinnedHttpResponse, pinned_http_request
 from vl.perception import (
     ActiveStreamObserver,
     DeterministicFeatureHasher,
@@ -1290,6 +1291,43 @@ def _softmax_1d(logits: np.ndarray) -> np.ndarray:
     return ex / float(np.sum(ex))
 
 
+def _raw_http_fetch_pinned(
+    url: str,
+    *,
+    method: str = "GET",
+    body: bytes | None = None,
+    headers: Mapping[str, str] | None = None,
+    approved_hosts: frozenset[str],
+    max_response_bytes: int = 2 * 1024 * 1024,
+    timeout_seconds: float = 10.0,
+    ca_file: str | Path | None = None,
+    ssl_context: ssl.SSLContext | None = None,
+    resolver: Callable[..., list[Any]] | None = None,
+) -> PinnedHttpResponse:
+    """Zero-dependency post-DNS IP-pinned raw HTTP/HTTPS client preserving multi-value headers & NO auto-redirects."""
+    approved_lower = _normalize_approved_hosts(approved_hosts)
+    refusal = _check_safe_url(url, approved_lower)
+    if refusal is not None:
+        raise AuthorityRefusedError(refusal)
+    req_hdrs = {"User-Agent": "TheVirtualLayer-RawNavigator/0.8", "Connection": "close"}
+    if headers:
+        for k, v in headers.items():
+            req_hdrs[str(k)] = str(v)
+    return pinned_http_request(
+        url,
+        method=method,
+        headers=req_hdrs,
+        body=body,
+        allowed_hosts=approved_lower,
+        timeout_seconds=timeout_seconds,
+        max_response_bytes=max_response_bytes,
+        refuse_redirects=False,
+        ca_file=ca_file,
+        ssl_context=ssl_context,
+        resolver=resolver,
+    )
+
+
 def _raw_http_fetch_no_redirect(
     url: str,
     *,
@@ -1299,56 +1337,24 @@ def _raw_http_fetch_no_redirect(
     approved_hosts: frozenset[str],
     max_response_bytes: int = 2 * 1024 * 1024,
     timeout_seconds: float = 10.0,
+    ca_file: str | Path | None = None,
+    ssl_context: ssl.SSLContext | None = None,
+    resolver: Callable[..., list[Any]] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
-    """Zero-dependency raw HTTP/HTTPS client with strict host allowlist, byte cap, and NO auto-redirects."""
-    approved_lower = _normalize_approved_hosts(approved_hosts)
-    refusal = _check_safe_url(url, approved_lower)
-    if refusal is not None:
-        raise AuthorityRefusedError(refusal)
-    method_up = str(method).strip().upper()
-    if method_up not in ("GET", "POST", "HEAD"):
-        raise AuthorityRefusedError(f"Unsupported HTTP method {method!r}; allowed: GET, POST, HEAD.")
-    parsed = urllib.parse.urlparse(url)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.hostname:
-        raise AuthorityRefusedError(f"Unsupported or incomplete URL {url!r}.")
-    if parsed.hostname.lower().strip("[]") not in approved_lower:
-        raise AuthorityRefusedError(f"Host {parsed.hostname!r} not in approved_hosts.")
-
-    target = parsed.path or "/"
-    if parsed.query:
-        target = f"{target}?{parsed.query}"
-    req_hdrs = {"User-Agent": "TheVirtualLayer-RawNavigator/0.7", "Connection": "close"}
-    if headers:
-        for k, v in headers.items():
-            if any(ch in str(k) or ch in str(v) for ch in ("\r", "\n")):
-                raise AuthorityRefusedError("CRLF header injection refused.")
-            req_hdrs[str(k)] = str(v)
-    if body is not None and "Content-Length" not in req_hdrs:
-        req_hdrs["Content-Length"] = str(len(body))
-
-    conn: http.client.HTTPConnection
-    if scheme == "https":
-        conn = http.client.HTTPSConnection(
-            parsed.hostname,
-            parsed.port or 443,
-            timeout=timeout_seconds,
-            context=ssl.create_default_context(),
-        )
-    else:
-        conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=timeout_seconds)
-    try:
-        conn.request(method_up, target, body=body, headers=req_hdrs)
-        resp = conn.getresponse()
-        raw_body = resp.read(max_response_bytes + 1)
-        if len(raw_body) > max_response_bytes:
-            raise AuthorityRefusedError(
-                f"Response from {url!r} exceeded max_response_bytes={max_response_bytes}."
-            )
-        resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
-        return int(resp.status), resp_hdrs, raw_body
-    finally:
-        conn.close()
+    """Zero-dependency post-DNS IP-pinned raw HTTP/HTTPS client with strict host allowlist, byte cap, and NO auto-redirects."""
+    resp = _raw_http_fetch_pinned(
+        url,
+        method=method,
+        body=body,
+        headers=headers,
+        approved_hosts=approved_hosts,
+        max_response_bytes=max_response_bytes,
+        timeout_seconds=timeout_seconds,
+        ca_file=ca_file,
+        ssl_context=ssl_context,
+        resolver=resolver,
+    )
+    return resp.status, dict(resp.headers), resp.body
 
 
 def _format_raw_http_wire(status: int, headers: Mapping[str, str], body: bytes) -> bytes:
