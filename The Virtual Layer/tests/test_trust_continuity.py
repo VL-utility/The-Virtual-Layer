@@ -1,0 +1,373 @@
+"""Stage 10.5 — fixed-membership quorum anchors for trust-registry continuity."""
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import shutil
+import sqlite3
+
+import pytest
+
+from vl.attestation_identity import PersistentTransportIdentity
+from vl.canonical import Ed25519Keypair
+from vl.trust_continuity import (
+    DurableTrustAuthority,
+    TrustCommitDecision,
+    TrustContinuityCoordinator,
+    TrustContinuityError,
+    TrustContinuityMembership,
+    TrustContinuityProposal,
+    TrustPrepareCertificate,
+    verify_trust_continuity_proof,
+)
+from vl.trust_lifecycle import (
+    TransportTrustRegistryStore,
+    build_signed_trust_registry,
+    build_trust_peer_record,
+)
+
+NOW = 1_795_000_000_000
+REGISTRY_ID = "vl-continuity-test-registry"
+MEMBERS = ("anchor-a", "anchor-b", "anchor-c")
+
+
+def _digest(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _root_key() -> Ed25519Keypair:
+    return Ed25519Keypair.from_seed(bytes.fromhex("71" * 32))
+
+
+def _peer(seed: int) -> dict:
+    key = Ed25519Keypair.from_seed(bytes([seed]) * 32)
+    pin = _digest(f"tls-pin-{seed}".encode())
+    return build_trust_peer_record(
+        peer_id=f"peer-{seed}",
+        public_key_hex=key.public_key_hex,
+        tls_cert_sha256=pin,
+        allowed_hosts=["peer.example.test"],
+        allowed_ports=[443],
+    )
+
+
+def _registry(
+    version: int,
+    predecessor: str | None,
+    *,
+    peers: list[dict] | None = None,
+) -> dict:
+    return build_signed_trust_registry(
+        registry_id=REGISTRY_ID,
+        version=version,
+        previous_registry_digest=predecessor,
+        authority_id="registry-root",
+        authority_keypair=_root_key(),
+        peers=[] if peers is None else peers,
+        issued_at_epoch_ms=NOW + version * 100,
+        expires_at_epoch_ms=NOW + version * 100 + 100_000,
+    )
+
+
+def _cluster(tmp_path: Path):
+    identities = {
+        member: PersistentTransportIdentity(tmp_path / member / "identity")
+        for member in MEMBERS
+    }
+    membership = TrustContinuityMembership(
+        lineage_id="vl-production-trust-lineage",
+        registry_id=REGISTRY_ID,
+        coordinator_id=MEMBERS[0],
+        member_ids=MEMBERS,
+        member_public_keys={member: identity.public_key_hex for member, identity in identities.items()},
+    )
+    authorities = {
+        member: DurableTrustAuthority(membership, member, tmp_path / member)
+        for member in MEMBERS
+    }
+    return membership, authorities, TrustContinuityCoordinator(membership, authorities)
+
+
+def _proposal(membership: TrustContinuityMembership, registry: dict) -> TrustContinuityProposal:
+    return TrustContinuityProposal(
+        membership_digest=membership.digest,
+        lineage_id=membership.lineage_id,
+        registry_id=membership.registry_id,
+        generation=registry["version"],
+        predecessor_registry_digest=(
+            membership.genesis_registry_digest
+            if registry["version"] == 1
+            else registry["previous_registry_digest"]
+        ),
+        registry_digest=registry["registry_digest"],
+        proposer_id=membership.coordinator_id,
+    )
+
+
+def test_quorum_seals_signed_registry_and_restores_exact_high_water_after_restart(tmp_path: Path):
+    membership, authorities, coordinator = _cluster(tmp_path)
+    registry_v1 = _registry(1, None, peers=[_peer(1)])
+    proof_v1 = coordinator.seal_registry(
+        registry_v1,
+        trusted_authority_id="registry-root",
+        trusted_authority_public_key_hex=_root_key().public_key_hex,
+        now_epoch_ms=NOW + 1_000,
+    )
+    assert len(proof_v1.certificate.votes) == 3
+    assert len(proof_v1.decisions) == 3
+    assert coordinator.high_water() == (1, registry_v1["registry_digest"])
+    assert verify_trust_continuity_proof(proof_v1.snapshot(), membership=membership) == proof_v1
+
+    store = TransportTrustRegistryStore(tmp_path / "local-registry.sqlite3")
+    installed_v1 = coordinator.install_registry(
+        store,
+        registry_v1,
+        trusted_authority_id="registry-root",
+        trusted_authority_public_key_hex=_root_key().public_key_hex,
+        now_epoch_ms=NOW + 1_001,
+    )
+    assert installed_v1["registry_digest"] == registry_v1["registry_digest"]
+
+    registry_v2 = _registry(2, registry_v1["registry_digest"], peers=[_peer(1), _peer(2)])
+    proof_v2 = coordinator.seal_registry(
+        registry_v2,
+        trusted_authority_id="registry-root",
+        trusted_authority_public_key_hex=_root_key().public_key_hex,
+        now_epoch_ms=NOW + 1_200,
+    )
+    assert proof_v2.proposal.generation == 2
+    store.install_registry if False else None
+    coordinator.install_registry(
+        store,
+        registry_v2,
+        trusted_authority_id="registry-root",
+        trusted_authority_public_key_hex=_root_key().public_key_hex,
+        now_epoch_ms=NOW + 1_201,
+    )
+
+    # Reconstruct all three authority processes from their independent durable
+    # journals and file-protected identities.
+    reopened = {
+        member: DurableTrustAuthority(membership, member, tmp_path / member)
+        for member in MEMBERS
+    }
+    restored = TrustContinuityCoordinator(membership, reopened)
+    assert all(authority.verify() for authority in reopened.values())
+    assert restored.high_water() == (2, registry_v2["registry_digest"])
+    restored_proof = restored.latest_proof()
+    assert restored_proof is not None
+    assert restored_proof.snapshot() == proof_v2.snapshot()
+    assert restored.verify_current_registry(
+        registry_v2,
+        trusted_authority_id="registry-root",
+        trusted_authority_public_key_hex=_root_key().public_key_hex,
+        now_epoch_ms=NOW + 1_202,
+    )
+
+    with pytest.raises(TrustContinuityError, match="stale|conflicts"):
+        restored.verify_current_registry(
+            registry_v1,
+            trusted_authority_id="registry-root",
+            trusted_authority_public_key_hex=_root_key().public_key_hex,
+            now_epoch_ms=NOW + 1_203,
+        )
+
+
+def test_one_local_commit_is_not_a_global_head_and_retry_reuses_exact_certificate(tmp_path: Path):
+    membership, authorities, coordinator = _cluster(tmp_path)
+    registry = _registry(1, None)
+    proposal = _proposal(membership, registry)
+
+    vote_a = authorities[MEMBERS[0]].prepare(proposal)
+    vote_b = authorities[MEMBERS[1]].prepare(proposal)
+    certificate = TrustPrepareCertificate(membership.digest, proposal.digest, (vote_a, vote_b))
+    decision_a = authorities[MEMBERS[0]].commit(proposal, certificate)
+    assert decision_a.registry_digest == registry["registry_digest"]
+
+    # B and C still report the genesis head: one durable local decision is not
+    # enough to move the externally admitted high-water.
+    assert coordinator.high_water() == (0, membership.genesis_registry_digest)
+    assert coordinator.latest_proof() is None
+    with pytest.raises(TrustContinuityError, match="No non-genesis"):
+        coordinator.verify_current_registry(
+            registry,
+            trusted_authority_id="registry-root",
+            trusted_authority_public_key_hex=_root_key().public_key_hex,
+            now_epoch_ms=NOW + 1_000,
+        )
+
+    # Simulate a coordinator/process restart between one and two COMMITs.
+    reopened = {
+        member: DurableTrustAuthority(membership, member, tmp_path / member)
+        for member in MEMBERS
+    }
+    resumed = TrustContinuityCoordinator(membership, reopened)
+    proof = resumed.seal_registry(
+        registry,
+        trusted_authority_id="registry-root",
+        trusted_authority_public_key_hex=_root_key().public_key_hex,
+        now_epoch_ms=NOW + 1_001,
+    )
+    assert proof.certificate.snapshot() == certificate.snapshot()
+    assert len(proof.decisions) >= membership.quorum_size
+    assert resumed.high_water() == (1, registry["registry_digest"])
+
+
+def test_conflicting_prepared_history_cannot_gather_a_second_majority(tmp_path: Path):
+    membership, authorities, coordinator = _cluster(tmp_path)
+    original = _registry(1, None, peers=[_peer(3)])
+    conflicting = _registry(1, None, peers=[_peer(4)])
+    original_proposal = _proposal(membership, original)
+    authorities[MEMBERS[0]].prepare(original_proposal)
+    authorities[MEMBERS[1]].prepare(original_proposal)
+
+    # The two original votes lock a majority-intersecting set. A conflicting
+    # value can collect only C's vote and therefore cannot be certified.
+    with pytest.raises(TrustContinuityError, match="prepare quorum"):
+        coordinator.seal_registry(
+            conflicting,
+            trusted_authority_id="registry-root",
+            trusted_authority_public_key_hex=_root_key().public_key_hex,
+            now_epoch_ms=NOW + 1_000,
+        )
+
+    proof = coordinator.seal_registry(
+        original,
+        trusted_authority_id="registry-root",
+        trusted_authority_public_key_hex=_root_key().public_key_hex,
+        now_epoch_ms=NOW + 1_001,
+    )
+    assert proof.proposal.digest == original_proposal.digest
+    assert coordinator.high_water() == (1, original["registry_digest"])
+
+
+def test_partition_without_read_or_prepare_quorum_fails_closed(tmp_path: Path):
+    membership, authorities, _ = _cluster(tmp_path)
+    registry = _registry(1, None)
+
+    minority = TrustContinuityCoordinator(membership, {MEMBERS[1]: authorities[MEMBERS[1]]})
+    with pytest.raises(TrustContinuityError, match="read quorum"):
+        minority.seal_registry(
+            registry,
+            trusted_authority_id="registry-root",
+            trusted_authority_public_key_hex=_root_key().public_key_hex,
+            now_epoch_ms=NOW + 1_000,
+        )
+
+    # The partition containing the configured coordinator and one independent
+    # member has a strict majority and can commit while C is unavailable.
+    majority_partition = TrustContinuityCoordinator(
+        membership,
+        {MEMBERS[0]: authorities[MEMBERS[0]], MEMBERS[1]: authorities[MEMBERS[1]]},
+    )
+    proof = majority_partition.seal_registry(
+        registry,
+        trusted_authority_id="registry-root",
+        trusted_authority_public_key_hex=_root_key().public_key_hex,
+        now_epoch_ms=NOW + 1_001,
+    )
+    assert len(proof.decisions) == 2
+    assert majority_partition.high_water() == (1, registry["registry_digest"])
+
+
+def test_restored_stale_authority_disk_cannot_roll_back_quorum_high_water(tmp_path: Path):
+    membership, authorities, coordinator = _cluster(tmp_path)
+    registry_v1 = _registry(1, None)
+    coordinator.seal_registry(
+        registry_v1,
+        trusted_authority_id="registry-root",
+        trusted_authority_public_key_hex=_root_key().public_key_hex,
+        now_epoch_ms=NOW + 1_000,
+    )
+
+    stale_snapshot = tmp_path / "anchor-c-at-v1.sqlite3"
+    source_path = authorities[MEMBERS[2]].path
+    with sqlite3.connect(source_path) as source, sqlite3.connect(stale_snapshot) as destination:
+        source.backup(destination)
+
+    registry_v2 = _registry(2, registry_v1["registry_digest"])
+    coordinator.seal_registry(
+        registry_v2,
+        trusted_authority_id="registry-root",
+        trusted_authority_public_key_hex=_root_key().public_key_hex,
+        now_epoch_ms=NOW + 1_200,
+    )
+
+    # Restore only C's v1 journal volume. A and B still independently report
+    # the v2 quorum head; stale C cannot make v1 current again.
+    with sqlite3.connect(source_path) as connection:
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    for suffix in ("-wal", "-shm"):
+        Path(str(source_path) + suffix).unlink(missing_ok=True)
+    shutil.copy2(stale_snapshot, source_path)
+    stale_c = DurableTrustAuthority(membership, MEMBERS[2], tmp_path / MEMBERS[2])
+    assert stale_c.verify()
+
+    reopened = {
+        MEMBERS[0]: DurableTrustAuthority(membership, MEMBERS[0], tmp_path / MEMBERS[0]),
+        MEMBERS[1]: DurableTrustAuthority(membership, MEMBERS[1], tmp_path / MEMBERS[1]),
+        MEMBERS[2]: stale_c,
+    }
+    restored = TrustContinuityCoordinator(membership, reopened)
+    assert restored.high_water() == (2, registry_v2["registry_digest"])
+    with pytest.raises(TrustContinuityError, match="stale|conflicts"):
+        restored.verify_current_registry(
+            registry_v1,
+            trusted_authority_id="registry-root",
+            trusted_authority_public_key_hex=_root_key().public_key_hex,
+            now_epoch_ms=NOW + 1_300,
+        )
+
+    # The current majority can advance without the stale participant. The
+    # stale authority refuses generation 3 because it still has generation 1.
+    registry_v3 = _registry(3, registry_v2["registry_digest"])
+    proof_v3 = restored.seal_registry(
+        registry_v3,
+        trusted_authority_id="registry-root",
+        trusted_authority_public_key_hex=_root_key().public_key_hex,
+        now_epoch_ms=NOW + 1_400,
+    )
+    assert len(proof_v3.decisions) == 2
+    assert restored.high_water() == (3, registry_v3["registry_digest"])
+
+
+def test_proof_tampering_and_nonmember_signatures_are_rejected(tmp_path: Path):
+    membership, authorities, coordinator = _cluster(tmp_path)
+    registry = _registry(1, None)
+    proof = coordinator.seal_registry(
+        registry,
+        trusted_authority_id="registry-root",
+        trusted_authority_public_key_hex=_root_key().public_key_hex,
+        now_epoch_ms=NOW + 1_000,
+    )
+    tampered = proof.snapshot()
+    tampered["decisions"][0]["registry_digest"] = "f" * 64
+    with pytest.raises(TrustContinuityError):
+        verify_trust_continuity_proof(tampered, membership=membership)
+
+    # A proof must carry distinct, configured members. Replacing a decision
+    # member ID without its private key cannot manufacture a majority.
+    wrong_member = proof.snapshot()
+    wrong_member["decisions"][0]["member_id"] = "anchor-outsider"
+    with pytest.raises(TrustContinuityError):
+        verify_trust_continuity_proof(wrong_member, membership=membership)
+
+
+def test_authority_journal_detects_hash_chain_tampering(tmp_path: Path):
+    membership, authorities, _ = _cluster(tmp_path)
+    authority = authorities[MEMBERS[0]]
+    registry = _registry(1, None)
+    authority.prepare(_proposal(membership, registry))
+
+    with sqlite3.connect(authority.path) as connection:
+        connection.execute("DROP TRIGGER trust_journal_no_update")
+        row = connection.execute("SELECT sequence,event_json FROM journal_events").fetchone()
+        connection.execute(
+            "UPDATE journal_events SET event_json=? WHERE sequence=?",
+            (b'{"schema":"tampered"}', row[0]),
+        )
+        connection.commit()
+
+    assert authority.verify() is False
+    with pytest.raises(TrustContinuityError, match="hash-chain"):
+        DurableTrustAuthority(membership, MEMBERS[0], tmp_path / MEMBERS[0])
