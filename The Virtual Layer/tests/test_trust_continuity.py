@@ -392,6 +392,8 @@ def test_independent_authority_prepare_and_commit_survive_real_process_exit(tmp_
         lineage_id="vl-process-boundary-lineage",
         registry_id=REGISTRY_ID,
         coordinator_id=MEMBERS[0],
+        registry_authority_id="registry-root",
+        registry_authority_public_key_hex=_root_key().public_key_hex,
         member_ids=MEMBERS,
         member_public_keys={member: identity.public_key_hex for member, identity in identity_map.items()},
     )
