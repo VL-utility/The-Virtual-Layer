@@ -206,7 +206,7 @@ function main() {
   });
   process.stdout.write(JSON.stringify(result) + "\n");
 }
-if (process.argv[1] && new URL(import.meta.url).pathname === process.argv[1].replaceAll("\\", "/")) {
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     main();
   } catch (error) {
