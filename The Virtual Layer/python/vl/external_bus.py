@@ -31,15 +31,27 @@ import json
 import math
 from pathlib import Path
 import re
+import secrets
 import ssl
 import struct
 import sys
 import threading
 import time
+import uuid
 from typing import Any, Protocol
 import urllib.parse
 
 from vl.authority import AuthorityRefusedError
+from vl.attestation import (
+    AttestationReplayStore,
+    TransportAttestationError,
+    build_remote_hop_receipt,
+    build_signed_remote_hop_execution_claim,
+    build_signed_transport_execution_attestation,
+    transport_observation_from_response,
+    verify_remote_hop_receipt,
+    verify_transport_execution_attestation,
+)
 from vl.canonical import GENESIS_DIGEST, MAX_SAFE_INTEGER, canonical_bytes, domain_digest, sha256_hex
 from vl.capsule import KeyStateCapsule
 from vl.net_guard import pinned_http_request, resolve_and_pin_url
