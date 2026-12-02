@@ -2144,14 +2144,14 @@ def audit_structural_execution_receipt(bundle: Mapping[str, Any]) -> dict[str, A
         raise AuditError("StructuralExecution observation unit_ids must be unique.")
     source_ref = obs["source_ref"]
     source_keys = {
-        "schema", "digest", "content_digest", "source_id", "revision",
+        "schema", "digest", "content_digest", "adapter", "source_id", "revision",
         "scope", "locator", "byte_start", "byte_end",
     }
     if not _has_exact_keys(source_ref, source_keys) or source_ref["schema"] != "vl.source-ref.v1":
         raise AuditError("StructuralExecution source reference is malformed.")
     source_ref_dg = _require_sha256_hex(source_ref["digest"], "source_ref.digest")
     source_content_dg = _require_sha256_hex(source_ref["content_digest"], "source_ref.content_digest")
-    for key in ("source_id", "revision", "scope", "locator"):
+    for key in ("adapter", "source_id", "revision", "scope", "locator"):
         if type(source_ref[key]) is not str or not source_ref[key].strip():
             raise AuditError(f"source_ref.{key} must be a non-empty string.")
     start, end = source_ref["byte_start"], source_ref["byte_end"]
