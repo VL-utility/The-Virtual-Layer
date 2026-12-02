@@ -456,3 +456,68 @@ sys.stdout.write(json.dumps(result, sort_keys=True))
     assert proof is not None
     assert proof.proposal.digest == proposal.digest
     assert coordinator.high_water() == (1, registry["registry_digest"])
+
+
+def test_each_prepare_authority_checks_registry_document_against_pinned_root(tmp_path: Path):
+    membership, authorities, coordinator = _cluster(tmp_path)
+    attacker_root = Ed25519Keypair.from_seed(bytes.fromhex("ee" * 32))
+    forged = build_signed_trust_registry(
+        registry_id=REGISTRY_ID,
+        version=1,
+        previous_registry_digest=None,
+        authority_id="attacker-root",
+        authority_keypair=attacker_root,
+        peers=[],
+        issued_at_epoch_ms=NOW + 100,
+        expires_at_epoch_ms=NOW + 86_400_100,
+    )
+    forged_proposal = _proposal(membership, forged)
+    with pytest.raises(TrustContinuityError, match="pinned registry authority"):
+        authorities[MEMBERS[0]].prepare(forged_proposal)
+
+    with pytest.raises(TrustContinuityError, match="fixed membership root"):
+        coordinator.seal_registry(
+            forged,
+            trusted_authority_id="attacker-root",
+            trusted_authority_public_key_hex=attacker_root.public_key_hex,
+            now_epoch_ms=NOW + 1_000,
+        )
+
+
+def test_fixed_membership_rejects_non_majority_and_duplicate_authority_keys(tmp_path: Path):
+    one, two = _key_for_membership(tmp_path)
+    with pytest.raises(TrustContinuityError, match="strict-majority"):
+        TrustContinuityMembership(
+            lineage_id="invalid-two-member-lineage",
+            registry_id=REGISTRY_ID,
+            coordinator_id="member-a",
+            registry_authority_id="registry-root",
+            registry_authority_public_key_hex=_root_key().public_key_hex,
+            member_ids=("member-a", "member-b"),
+            member_public_keys={
+                "member-a": one.public_key_hex,
+                "member-b": two.public_key_hex,
+            },
+            quorum_size=1,
+        )
+
+    with pytest.raises(TrustContinuityError, match="distinct Ed25519"):
+        TrustContinuityMembership(
+            lineage_id="invalid-duplicate-keys",
+            registry_id=REGISTRY_ID,
+            coordinator_id="member-a",
+            registry_authority_id="registry-root",
+            registry_authority_public_key_hex=_root_key().public_key_hex,
+            member_ids=("member-a", "member-b", "member-c"),
+            member_public_keys={
+                "member-a": one.public_key_hex,
+                "member-b": two.public_key_hex,
+                "member-c": two.public_key_hex,
+            },
+        )
+
+
+def _key_for_membership(tmp_path: Path):
+    a = PersistentTransportIdentity(tmp_path / "membership-a" / "identity")
+    b = PersistentTransportIdentity(tmp_path / "membership-b" / "identity")
+    return a, b
