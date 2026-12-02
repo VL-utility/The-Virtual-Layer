@@ -2154,6 +2154,18 @@ def audit_structural_execution_receipt(bundle: Mapping[str, Any]) -> dict[str, A
     for key in ("adapter", "source_id", "revision", "scope", "locator"):
         if type(source_ref[key]) is not str or not source_ref[key].strip():
             raise AuditError(f"source_ref.{key} must be a non-empty string.")
+    source_ref_payload = {
+        "adapter": source_ref["adapter"],
+        "byte_end": source_ref["byte_end"],
+        "byte_start": source_ref["byte_start"],
+        "digest": source_content_dg,
+        "locator": source_ref["locator"],
+        "revision": source_ref["revision"],
+        "scope": source_ref["scope"],
+        "source_id": source_ref["source_id"],
+    }
+    if source_ref_dg != domain_digest("vl.source-ref.v1", source_ref_payload):
+        raise AuditError("StructuralExecution source_ref digest mismatch.")
     start, end = source_ref["byte_start"], source_ref["byte_end"]
     if (start is None) != (end is None):
         raise AuditError("source_ref byte_start/byte_end must be set together.")
