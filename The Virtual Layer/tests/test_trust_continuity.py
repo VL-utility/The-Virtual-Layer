@@ -521,3 +521,34 @@ def _key_for_membership(tmp_path: Path):
     a = PersistentTransportIdentity(tmp_path / "membership-a" / "identity")
     b = PersistentTransportIdentity(tmp_path / "membership-b" / "identity")
     return a, b
+
+
+def test_proposal_detaches_and_freezes_registry_document_and_binds_predecessor(tmp_path: Path):
+    membership, authorities, _ = _cluster(tmp_path)
+    registry = _registry(1, None, peers=[_peer(17)])
+    proposal = _proposal(membership, registry)
+    original_digest = proposal.digest
+
+    # Mutating the caller's source document after proposal construction must
+    # not change the proposal's content identity.
+    registry["peers"].clear()
+    assert proposal.digest == original_digest
+    assert len(proposal.snapshot()["registry_document"]["peers"]) == 1
+
+    with pytest.raises((AttributeError, TypeError)):
+        proposal.registry_document["peers"].append(_peer(18))
+    with pytest.raises(TypeError):
+        proposal.registry_document["peers"][0]["peer_id"] = "rewritten-peer"
+
+    bad_predecessor = TrustContinuityProposal(
+        membership_digest=membership.digest,
+        lineage_id=membership.lineage_id,
+        registry_id=membership.registry_id,
+        generation=1,
+        predecessor_registry_digest="f" * 64,
+        registry_digest=proposal.registry_digest,
+        proposer_id=membership.coordinator_id,
+        registry_document=proposal.snapshot()["registry_document"],
+    )
+    with pytest.raises(TrustContinuityError, match="predecessor"):
+        authorities[MEMBERS[0]].prepare(bad_predecessor)
