@@ -133,13 +133,15 @@ def build_signed_hop_execution_claim(
     issued_at_epoch_ms: int | None = None,
 ) -> dict[str, Any]:
     """Build a peer-signed claim binding a specific request nonce to one path hop."""
+    if type(hop_index) is not int or hop_index < 0:
+        raise TransportAttestationError("hop_index must be a non-negative integer.")
     body = {
         "schema": CLAIM_SCHEMA,
         "peer_id": _text(peer_id, "peer_id"),
         "public_key_hex": _text(keypair.public_key_hex, "public_key_hex"),
         "request_id": _text(request_id, "request_id"),
         "nonce": _digest(nonce, "nonce"),
-        "hop_index": _positive_int(hop_index + 1, "hop_index + 1") - 1,
+        "hop_index": hop_index,
         "stage_id": _text(stage_id, "stage_id"),
         "input_digest": _digest(input_digest, "input_digest"),
         "output_digest": _digest(output_digest, "output_digest"),
@@ -292,7 +294,8 @@ def verify_transport_execution_attestation(
         raise TransportAttestationError("Peer claim is not bound to this request and nonce.")
     _positive_int(c["sequence"], "peer sequence")
     _positive_int(c["issued_at_epoch_ms"], "peer issued_at_epoch_ms")
-    _positive_int(c["hop_index"] + 1, "peer hop_index + 1")
+    if type(c["hop_index"]) is not int or c["hop_index"] < 0:
+        raise TransportAttestationError("peer hop_index must be a non-negative integer.")
     for name in ("input_digest", "output_digest", "result_capsule_digest", "path_receipt_digest", "tls_server_cert_sha256"):
         _digest(c[name], f"peer.{name}")
     _digest(c["parent_capsule_digest"], "peer.parent_capsule_digest", nullable=True)
@@ -450,6 +453,10 @@ class AttestationReplayStore:
                     (identity, sequence),
                 )
             conn.execute("COMMIT")
+        except sqlite3.IntegrityError as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise TransportAttestationError("Replay refusal: nonce already consumed or duplicate ledger key.") from exc
         except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
