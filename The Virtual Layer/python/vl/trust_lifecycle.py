@@ -369,6 +369,7 @@ def _verify_peer_record(peer_record: Mapping[str, Any]) -> dict[str, Any]:
     state_generation = 1
     predecessor: str | None = None
     sequence_high_water = 0
+    last_transition_issued = 0
     for transition in chain:
         result = verify_peer_key_transition(
             transition,
@@ -379,6 +380,10 @@ def _verify_peer_record(peer_record: Mapping[str, Any]) -> dict[str, Any]:
             expected_previous_transition_digest=predecessor,
             minimum_last_sequence=sequence_high_water,
         )
+        transition_issued = int(transition["issued_at_epoch_ms"])
+        if transition_issued <= last_transition_issued:
+            raise TransportTrustLifecycleError("Peer key transition issue times must increase.")
+        last_transition_issued = transition_issued
         state_key = result["public_key_hex"]
         state_cert = result["tls_cert_sha256"]
         state_generation = result["generation"]
@@ -540,6 +545,8 @@ def _peer_state_continues(previous: Mapping[str, Any], current: Mapping[str, Any
             or old["public_key_hex"] != new["public_key_hex"]
             or old["tls_cert_sha256"] != new["tls_cert_sha256"]
             or old_chain != new_chain
+            or old["revoked_at_epoch_ms"] != new["revoked_at_epoch_ms"]
+            or new["last_sequence"] < old["last_sequence"]
         ):
             raise TransportTrustLifecycleError("Revoked peer identity is immutable.")
     elif new["status"] == "revoked":
@@ -548,6 +555,7 @@ def _peer_state_continues(previous: Mapping[str, Any], current: Mapping[str, Any
             or old["public_key_hex"] != new["public_key_hex"]
             or old["tls_cert_sha256"] != new["tls_cert_sha256"]
             or old_chain != new_chain
+            or new["last_sequence"] < old["last_sequence"]
         ):
             raise TransportTrustLifecycleError("Revoke the current peer identity before rotating it.")
     else:
@@ -663,6 +671,8 @@ class TransportTrustRegistryStore:
                 if head is None:
                     if version != 1 or verified["previous_registry_digest"] is not None:
                         raise TransportTrustLifecycleError("First installed trust registry must be version 1.")
+                    if any(peer["status"] != "active" for peer in verified["peers"]):
+                        raise TransportTrustLifecycleError("Initial trust registry peers must be active.")
                 else:
                     previous_version, previous_digest = int(head[0]), str(head[1])
                     if version != previous_version + 1 or verified["previous_registry_digest"] != previous_digest:
@@ -674,6 +684,15 @@ class TransportTrustRegistryStore:
                     if row is None:
                         raise TransportTrustLifecycleError("Trust registry head has no matching immutable entry.")
                     previous = parse_strict_json(bytes(row[0]))
+                    if (
+                        previous["authority_id"] != verified["authority_id"]
+                        or previous["authority_public_key_hex"] != verified["authority_public_key_hex"]
+                    ):
+                        raise TransportTrustLifecycleError(
+                            "Trust registry signing authority cannot rotate inside the same registry lineage."
+                        )
+                    if verified["issued_at_epoch_ms"] <= previous["issued_at_epoch_ms"]:
+                        raise TransportTrustLifecycleError("Trust registry issue time must increase with its version.")
                     old_peers = {item["peer_id"]: item for item in previous["peers"]}
                     new_peers = {item["peer_id"]: item for item in verified["peers"]}
                     for peer_id, old_peer in old_peers.items():
@@ -681,6 +700,12 @@ class TransportTrustRegistryStore:
                         if new_peer is None:
                             raise TransportTrustLifecycleError("A peer must be explicitly revoked, not removed.")
                         _peer_state_continues(old_peer, new_peer)
+                        if (
+                            old_peer["status"] == "active"
+                            and new_peer["status"] == "revoked"
+                            and new_peer["revoked_at_epoch_ms"] < previous["issued_at_epoch_ms"]
+                        ):
+                            raise TransportTrustLifecycleError("Peer revocation predates the preceding registry version.")
                     for peer_id, new_peer in new_peers.items():
                         if peer_id not in old_peers:
                             if (
