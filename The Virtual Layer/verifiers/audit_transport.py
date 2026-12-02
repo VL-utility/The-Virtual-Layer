@@ -17,6 +17,8 @@ from audit import AuditError, canonical_bytes, domain_digest, parse_strict_json,
 
 ATTESTATION_SCHEMA = "vl.transport-execution-attestation.v1"
 CLAIM_SCHEMA = "vl.transport-execution-claim.v1"
+REMOTE_HOP_CLAIM_SCHEMA = "vl.transport-execution-claim.v2"
+REMOTE_HOP_RECEIPT_SCHEMA = "vl.remote-path-hop-receipt.v1"
 TRANSPORT_SCHEMA = "vl.transport-observation.v1"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX128 = re.compile(r"^[0-9a-f]{128}$")
@@ -106,18 +108,25 @@ def audit_transport_execution_attestation(
     if not verify_ed25519(issuer_pk, a_msg, a["signature_hex"]):
         raise AuditError("Invalid observer Ed25519 signature.")
 
-    c = _keys(
-        a["peer_claim"],
-        {
+    if a["peer_claim"].get("schema") == CLAIM_SCHEMA:
+        claim_keys = {
             "schema", "peer_id", "public_key_hex", "request_id", "nonce", "hop_index",
             "stage_id", "input_digest", "output_digest", "parent_capsule_digest",
             "result_capsule_digest", "path_receipt_digest", "tls_server_cert_sha256",
             "sequence", "issued_at_epoch_ms", "claim_digest", "signature_hex", "signature_scheme",
-        },
-        "peer claim",
-    )
-    if c["schema"] != CLAIM_SCHEMA or c["signature_scheme"] != "ed25519-rfc8032":
-        raise AuditError("Unsupported peer claim schema or signature scheme.")
+        }
+    elif a["peer_claim"].get("schema") == REMOTE_HOP_CLAIM_SCHEMA:
+        claim_keys = {
+            "schema", "peer_id", "public_key_hex", "request_id", "nonce", "hop_index",
+            "hop_id", "stage_id", "input_digest", "output_digest", "parent_capsule_digest",
+            "result_capsule_digest", "path_receipt_digest", "tls_server_cert_sha256",
+            "sequence", "issued_at_epoch_ms", "hop_receipt", "claim_digest", "signature_hex", "signature_scheme",
+        }
+    else:
+        raise AuditError("Unsupported peer claim schema.")
+    c = _keys(a["peer_claim"], claim_keys, "peer claim")
+    if c["signature_scheme"] != "ed25519-rfc8032":
+        raise AuditError("Unsupported peer claim signature scheme.")
     peer_id = _str(c["peer_id"], "peer_id")
     peer_policy = peers.get(peer_id)
     if not isinstance(peer_policy, Mapping) or set(peer_policy) != {
@@ -133,20 +142,62 @@ def audit_transport_execution_attestation(
     issued_at = _uint(c["issued_at_epoch_ms"], "peer issued_at_epoch_ms")
     hop_index = _uint(c["hop_index"], "peer hop_index", minimum=0)
     _str(c["stage_id"], "peer stage_id")
-    for field in ("input_digest", "output_digest", "result_capsule_digest", "path_receipt_digest", "tls_server_cert_sha256"):
+    for field in ("input_digest", "output_digest", "path_receipt_digest", "tls_server_cert_sha256"):
         _sha(c[field], f"peer.{field}")
     _sha(c["parent_capsule_digest"], "peer.parent_capsule_digest", nullable=True)
+    _sha(
+        c["result_capsule_digest"], "peer.result_capsule_digest",
+        nullable=(c["schema"] == REMOTE_HOP_CLAIM_SCHEMA),
+    )
+    if c["schema"] == REMOTE_HOP_CLAIM_SCHEMA:
+        _str(c["hop_id"], "peer.hop_id")
+        receipt = _keys(
+            c["hop_receipt"],
+            {
+                "schema", "request_id", "nonce", "hop_index", "hop_id", "stage_id",
+                "stage_digest", "input_digest", "output_digest", "op", "role",
+                "delta_ttl", "external_bytes_scanned", "emitted_bytes", "receipt_digest",
+            },
+            "remote hop receipt",
+        )
+        if receipt["schema"] != REMOTE_HOP_RECEIPT_SCHEMA:
+            raise AuditError("Invalid remote hop receipt schema.")
+        _str(receipt["request_id"], "hop_receipt.request_id")
+        _sha(receipt["nonce"], "hop_receipt.nonce")
+        if receipt["hop_index"] != hop_index or receipt["hop_id"] != c["hop_id"]:
+            raise AuditError("Remote hop receipt index/ID mismatch.")
+        if receipt["request_id"] != request_id or receipt["nonce"] != nonce:
+            raise AuditError("Remote hop receipt challenge mismatch.")
+        if receipt["stage_id"] != c["stage_id"] or receipt["input_digest"] != c["input_digest"] or receipt["output_digest"] != c["output_digest"]:
+            raise AuditError("Remote hop receipt stage/input/output binding mismatch.")
+        for field in ("hop_id", "stage_id", "op", "role"):
+            _str(receipt[field], f"hop_receipt.{field}")
+        for field in ("stage_digest", "input_digest", "output_digest"):
+            _sha(receipt[field], f"hop_receipt.{field}")
+        if receipt["delta_ttl"] is not None and type(receipt["delta_ttl"]) is not int:
+            raise AuditError("hop_receipt.delta_ttl must be integer or null.")
+        for field in ("external_bytes_scanned", "emitted_bytes"):
+            _uint(receipt[field], f"hop_receipt.{field}", minimum=0)
+        receipt_body = {k: v for k, v in receipt.items() if k != "receipt_digest"}
+        receipt_digest = domain_digest(REMOTE_HOP_RECEIPT_SCHEMA, receipt_body)
+        if receipt["receipt_digest"] != receipt_digest or c["path_receipt_digest"] != receipt_digest:
+            raise AuditError("Remote hop receipt digest mismatch.")
     if expected_path_receipt_digest is not None and c["path_receipt_digest"] != _sha(
         expected_path_receipt_digest, "expected_path_receipt_digest"
     ):
         raise AuditError("path receipt digest mismatch.")
     c_body = {k: v for k, v in c.items() if k not in ("claim_digest", "signature_hex", "signature_scheme")}
-    c_digest = domain_digest(CLAIM_SCHEMA, c_body)
+    c_digest = domain_digest(c["schema"], c_body)
     if c["claim_digest"] != c_digest:
         raise AuditError("Peer claim digest mismatch.")
     if type(c["signature_hex"]) is not str or HEX128.fullmatch(c["signature_hex"]) is None:
         raise AuditError("Malformed peer signature.")
-    c_msg = canonical_bytes({"claim_digest": c_digest, "domain": "vl.transport-execution-claim.sig.v1"})
+    c_sig_domain = (
+        "vl.transport-execution-claim.v2.sig.v1"
+        if c["schema"] == REMOTE_HOP_CLAIM_SCHEMA
+        else "vl.transport-execution-claim.sig.v1"
+    )
+    c_msg = canonical_bytes({"claim_digest": c_digest, "domain": c_sig_domain})
     if not verify_ed25519(peer_pk, c_msg, c["signature_hex"]):
         raise AuditError("Invalid peer execution Ed25519 signature.")
 
@@ -209,6 +260,7 @@ def audit_transport_execution_attestation(
         "input_digest": c["input_digest"],
         "output_digest": c["output_digest"],
         "path_receipt_digest": c["path_receipt_digest"],
+        "hop_id": c.get("hop_id"),
         "status": "PASS",
     }
 
