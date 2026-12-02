@@ -421,7 +421,15 @@ def verify_transport_execution_attestation(
         raise TransportAttestationError("Peer signing key does not match configured trust anchor.")
     if c["request_id"] != request_id or c["nonce"] != nonce:
         raise TransportAttestationError("Peer claim is not bound to this request and nonce.")
-    _positive_int(c["sequence"], "peer sequence")
+    peer_sequence = _positive_int(c["sequence"], "peer sequence")
+    sequence_floor = peer_policy.get("sequence_floor", 1)
+    last_sequence = peer_policy.get("last_sequence", 0)
+    if type(sequence_floor) is not int or sequence_floor < 1:
+        raise TransportAttestationError("Trusted peer sequence_floor must be a positive integer.")
+    if type(last_sequence) is not int or last_sequence < 0:
+        raise TransportAttestationError("Trusted peer last_sequence must be a non-negative integer.")
+    if peer_sequence < max(sequence_floor, last_sequence + 1):
+        raise TransportAttestationError("Peer sequence is below the trust lifecycle floor or high-water mark.")
     _positive_int(c["issued_at_epoch_ms"], "peer issued_at_epoch_ms")
     if type(c["hop_index"]) is not int or c["hop_index"] < 0:
         raise TransportAttestationError("peer hop_index must be a non-negative integer.")
