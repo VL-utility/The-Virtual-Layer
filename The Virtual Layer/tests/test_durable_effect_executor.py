@@ -327,9 +327,10 @@ def test_legacy_callback_path_remains_explicitly_for_pure_operations(tmp_path: P
     assert replayed is False
     assert calls == [1]
 
-external_executor = SQLiteEffectExecutor(tmp_path / "external.sqlite")
-with pytest.raises(AuthorityRefusedError):
-    ledger.execute_with_durable_effect_executor(
-        "pure-op", {"kind": "deterministic", "input": 4}, external_executor
-    )
-assert external_executor.applied_count() == 0
+    external_executor = SQLiteEffectExecutor(tmp_path / "external.sqlite")
+    with pytest.raises(AuthorityRefusedError):
+        ledger.execute_with_durable_effect_executor(
+            "pure-op", {"kind": "deterministic", "input": 4}, external_executor
+        )
+    assert external_executor.applied_count() == 0
+    
