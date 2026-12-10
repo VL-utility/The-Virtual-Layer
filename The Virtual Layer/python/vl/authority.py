@@ -517,9 +517,15 @@ class EffectLedger:
         with self._lock, self._file_lock():
             self._sync_from_disk_locked()
             if op_id in self._committed:
-                if self._committed[op_id]["intent_digest"] != intent_dg:
+                committed = self._committed[op_id]
+                if committed["intent_digest"] != intent_dg:
                     raise AuthorityRefusedError(f"Conflicting intent payload replayed under op_id={op_id!r}!")
-                return self._committed[op_id]["result"], False
+                if committed.get("effect_receipt_digest") is not None:
+                    raise AuthorityRefusedError(
+                        f"Operation {op_id!r} was committed through a durable effect owner; "
+                        "replay it through execute_with_durable_effect_executor."
+                    )
+                return committed["result"], False
 
             self._ensure_intent_locked(op_id, intent_dg)
             applied = self._effect_applied.get(op_id)
@@ -556,9 +562,26 @@ class EffectLedger:
         with self._lock, self._file_lock():
             self._sync_from_disk_locked()
             if op_id in self._committed:
-                if self._committed[op_id]["intent_digest"] != intent_dg:
+                committed = self._committed[op_id]
+                if committed["intent_digest"] != intent_dg:
                     raise AuthorityRefusedError(f"Conflicting intent payload replayed under op_id={op_id!r}!")
-                return self._committed[op_id]["result"], False
+                receipt_digest = committed.get("effect_receipt_digest")
+                if not self._valid_digest(receipt_digest):
+                    raise AuthorityRefusedError(
+                        f"Operation {op_id!r} was not committed with a durable effect-owner receipt."
+                    )
+                committed_receipt = EffectExecutionReceipt(
+                    operation_id=op_id,
+                    intent_digest=intent_dg,
+                    effect_receipt_digest=receipt_digest,
+                    result=committed["result"],
+                    executed_now=False,
+                )
+                if verify(committed_receipt) is not True:
+                    raise AuthorityRefusedError(
+                        f"Effect owner rejected committed receipt replay for {op_id!r}!"
+                    )
+                return committed["result"], False
 
             self._ensure_intent_locked(op_id, intent_dg)
             applied = self._effect_applied.get(op_id)
