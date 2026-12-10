@@ -346,7 +346,14 @@ class EffectLedger:
         with self.wal_path.open("rb") as fh:
             fh.seek(self._synced_offset)
             chunk = fh.read()
-            new_end = fh.tell()
+        # A JSONL record is committed only when its trailing LF is present.
+        # Discard a torn final suffix, but parse and validate every complete
+        # prefix record before changing the file.
+        torn_tail = bool(chunk) and not chunk.endswith(b"\\n")
+        if torn_tail:
+            last_newline = chunk.rfind(b"\\n")
+            chunk = chunk[: last_newline + 1]
+        new_end = self._synced_offset + len(chunk)
         new_intents: dict[str, dict[str, Any]] = {}
         new_effect_applied: dict[str, dict[str, Any]] = {}
         new_committed: dict[str, dict[str, Any]] = {}
@@ -417,6 +424,11 @@ class EffectLedger:
                 if op_id in new_committed or op_id in self._committed:
                     raise AuthorityRefusedError(f"Duplicate COMMIT record for op_id={op_id!r}!")
                 new_committed[op_id] = dict(rec)
+        if torn_tail:
+            with self.wal_path.open("r+b") as fh:
+                fh.truncate(new_end)
+                fh.flush()
+                os.fsync(fh.fileno())
         self._intents.update(new_intents)
         self._effect_applied.update(new_effect_applied)
         self._committed.update(new_committed)
