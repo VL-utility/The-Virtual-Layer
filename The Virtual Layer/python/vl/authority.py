@@ -830,9 +830,18 @@ class Ed25519QuorumCluster:
 
 @dataclass(frozen=True)
 class ContinuityStageSpec:
+    """One pipeline stage backed by exactly one pure function or durable effect owner."""
+
     stage_id: str
     target_ground_fingerprint: str
-    fn: Callable[[Any], Any]
+    fn: Callable[[Any], Any] | None = None
+    effect_executor: DurableEffectExecutor | None = None
+
+    def __post_init__(self) -> None:
+        if (self.fn is None) == (self.effect_executor is None):
+            raise ValueError("a stage must provide exactly one of fn or effect_executor")
+        if self.fn is not None and not callable(self.fn):
+            raise TypeError("stage fn must be callable")
 
 
 class GenesisContinuityRunner:
@@ -896,11 +905,23 @@ class GenesisContinuityRunner:
         for idx in range(len(receipts), len(stages)):
             st = stages[idx]
             op_id = f"{self.pipeline_id}:stage:{idx}:{st.stage_id}"
-            out_val, _ = self.ledger.execute_idempotent(
-                op_id,
-                {"input": cur_val, "source_fp": prev_ground_fp, "target_fp": st.target_ground_fingerprint},
-                lambda st_fn=st.fn, v=cur_val: st_fn(v),
-            )
+            intent_payload = {
+                "input": cur_val,
+                "source_fp": prev_ground_fp,
+                "target_fp": st.target_ground_fingerprint,
+            }
+            if st.effect_executor is not None:
+                out_val, _ = self.ledger.execute_with_durable_effect_executor(
+                    op_id, intent_payload, st.effect_executor
+                )
+            else:
+                if st.fn is None:
+                    raise AuthorityRefusedError(
+                        f"Stage {st.stage_id!r} has neither a pure function nor a durable effect executor."
+                    )
+                out_val, _ = self.ledger.execute_idempotent(
+                    op_id, intent_payload, lambda st_fn=st.fn, v=cur_val: st_fn(v)
+                )
             out_dg = domain_digest("vl.stage-output.v1", out_val)
             manifest_dg = domain_digest(
                 "vl.stage-manifest.v1",
