@@ -854,12 +854,18 @@ class ContinuityStageSpec:
     target_ground_fingerprint: str
     fn: Callable[[Any], Any] | None = None
     effect_executor: DurableEffectExecutor | None = None
+    effect_intent_builder: Callable[[Any, str, str], Mapping[str, Any]] | None = None
 
     def __post_init__(self) -> None:
         if (self.fn is None) == (self.effect_executor is None):
             raise ValueError("a stage must provide exactly one of fn or effect_executor")
         if self.fn is not None and not callable(self.fn):
             raise TypeError("stage fn must be callable")
+        if self.effect_intent_builder is not None:
+            if self.effect_executor is None:
+                raise ValueError("effect_intent_builder requires effect_executor")
+            if not callable(self.effect_intent_builder):
+                raise TypeError("effect_intent_builder must be callable")
 
 
 class GenesisContinuityRunner:
@@ -929,6 +935,14 @@ class GenesisContinuityRunner:
                 "target_fp": st.target_ground_fingerprint,
             }
             if st.effect_executor is not None:
+                if st.effect_intent_builder is not None:
+                    intent_payload = st.effect_intent_builder(
+                        cur_val, prev_ground_fp, st.target_ground_fingerprint
+                    )
+                    if not isinstance(intent_payload, Mapping):
+                        raise AuthorityRefusedError(
+                            f"Stage {st.stage_id!r} effect intent builder must return a mapping."
+                        )
                 out_val, _ = self.ledger.execute_with_durable_effect_executor(
                     op_id, intent_payload, st.effect_executor
                 )
