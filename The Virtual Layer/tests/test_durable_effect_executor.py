@@ -263,16 +263,16 @@ def test_external_effect_recovery_does_not_reapply_committed_effect(
     assert ledger.is_committed("operation-atomic-1")
     assert ledger.get_committed_result("operation-atomic-1") == result
 
-# A committed external effect must use the effect-owner authority for every replay.
-with pytest.raises(AuthorityRefusedError):
-    ledger.execute_idempotent(
-        "operation-atomic-1", {"amount": 17}, lambda: {"value": -1}
+    # A committed external effect must use the effect-owner authority for every replay.
+    with pytest.raises(AuthorityRefusedError):
+        ledger.execute_idempotent(
+            "operation-atomic-1", {"amount": 17}, lambda: {"value": -1}
+        )
+    replayed_result, replayed_now = ledger.execute_with_durable_effect_executor(
+        "operation-atomic-1", {"amount": 17}, executor
     )
-replayed_result, replayed_now = ledger.execute_with_durable_effect_executor(
-    "operation-atomic-1", {"amount": 17}, executor
-)
-assert replayed_result == result
-assert replayed_now is False
+    assert replayed_result == result
+    assert replayed_now is False
     assert wal_path.read_bytes().endswith(b"\n")
 
     # The same operation identity cannot be reinterpreted with another intent.
