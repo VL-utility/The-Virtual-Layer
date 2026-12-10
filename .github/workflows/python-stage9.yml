@@ -23,6 +23,13 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Check out FileVisor artifact publication owner
+        uses: actions/checkout@v4
+        with:
+          repository: VL-utility/FileVisor
+          ref: c2e574ab7aacbc0e3042a85a01aa0f69e83ea323
+          path: deps/FileVisor
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -38,4 +45,6 @@ jobs:
 
       - name: Run Stage 9 verification suite
         working-directory: "The Virtual Layer"
-        run: python -W error::RuntimeWarning -W error::SyntaxWarning -m pytest -q tests/test_phase9_stage5_active_lifting.py tests/test_action_refinement.py tests/test_observer_refinement.py tests/test_structural_execution_contract.py tests/test_durable_effect_executor.py
+        env:
+          PYTHONPATH: ${{ github.workspace }}/deps/FileVisor/src
+        run: python -W error::RuntimeWarning -W error::SyntaxWarning -m pytest -q tests/test_phase9_stage5_active_lifting.py tests/test_action_refinement.py tests/test_observer_refinement.py tests/test_structural_execution_contract.py tests/test_durable_effect_executor.py tests/test_filevisor_effect_executor.py
