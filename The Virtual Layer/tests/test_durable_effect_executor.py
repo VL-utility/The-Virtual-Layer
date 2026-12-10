@@ -429,6 +429,16 @@ def test_effect_ledger_accepts_foreign_structural_receipt_type(tmp_path: Path) -
 
     class ForeignReceiptExecutor:
         def execute_or_replay(self, *, operation_id, intent_digest, intent_payload):
+            encoded = json.dumps(
+                {"intent": intent_payload, "op_id": operation_id},
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+            expected = hashlib.sha256(b"vl.wal-intent.v1\\x00" + encoded).hexdigest()
+            if intent_digest != expected:
+                raise AuthorityRefusedError("foreign executor rejected an unbound intent digest")
             receipt = effect_owner.execute_or_replay(
                 operation_id=operation_id,
                 intent_digest=intent_digest,
