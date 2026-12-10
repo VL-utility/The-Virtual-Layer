@@ -230,6 +230,13 @@ def test_external_effect_recovery_does_not_reapply_committed_effect(
     # context. The effect owner is the durable source of truth for the result.
     ledger = EffectLedger(wal_path)
     executor = SQLiteEffectExecutor(effect_db)
+    if crash_cut == "after_outer_effect_applied":
+        # The compatibility callback path has no authority to verify an
+        # effect-owner receipt, so it must not complete this recovery cut.
+        with pytest.raises(AuthorityRefusedError):
+            ledger.execute_idempotent(
+                "operation-atomic-1", {"amount": 17}, lambda: {"value": -1}
+            )
     result, executed_now = ledger.execute_with_durable_effect_executor(
         "operation-atomic-1", {"amount": 17}, executor
     )
@@ -266,6 +273,14 @@ def test_durable_executor_receipt_replay_is_idempotent(tmp_path: Path) -> None:
     assert replay.executed_now is False
     assert executor.applied_count() == 1
     assert executor.verify_receipt(replay) is True
+    forged = EffectExecutionReceipt(
+        replay.operation_id,
+        replay.intent_digest,
+        "0" * 64,
+        replay.result,
+        False,
+    )
+    assert executor.verify_receipt(forged) is False
 
 
 def test_legacy_callback_path_remains_explicitly_for_pure_operations(tmp_path: Path) -> None:
