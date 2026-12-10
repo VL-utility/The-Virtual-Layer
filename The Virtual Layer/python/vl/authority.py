@@ -349,9 +349,9 @@ class EffectLedger:
         # A JSONL record is committed only when its trailing LF is present.
         # Discard a torn final suffix, but parse and validate every complete
         # prefix record before changing the file.
-        torn_tail = bool(chunk) and not chunk.endswith(b"\\n")
+        torn_tail = bool(chunk) and not chunk.endswith(b"\n")
         if torn_tail:
-            last_newline = chunk.rfind(b"\\n")
+            last_newline = chunk.rfind(b"\n")
             chunk = chunk[: last_newline + 1]
         new_end = self._synced_offset + len(chunk)
         new_intents: dict[str, dict[str, Any]] = {}
