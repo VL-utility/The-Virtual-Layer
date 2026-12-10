@@ -26,6 +26,35 @@ from vl.authority import (
 WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
 
 
+class ClaimCheckingSQLiteEffectExecutor:
+    """Effect owner that asserts pipeline and resource operation identities remain distinct."""
+
+    def __init__(self, path: Path) -> None:
+        self.inner = SQLiteEffectExecutor(path)
+        self.last_pipeline_operation_id: str | None = None
+        self.last_resource_effect_id: str | None = None
+
+    def execute_or_replay(self, *, operation_id, intent_digest, intent_payload):
+        claim = intent_payload.get("claim") if isinstance(intent_payload, dict) else None
+        if not isinstance(claim, dict) or not isinstance(claim.get("operation_id"), str):
+            raise AuthorityRefusedError("pipeline builder omitted its resource effect claim")
+        if operation_id == claim["operation_id"]:
+            raise AuthorityRefusedError("pipeline and resource effect IDs must remain distinct")
+        self.last_pipeline_operation_id = operation_id
+        self.last_resource_effect_id = claim["operation_id"]
+        return self.inner.execute_or_replay(
+            operation_id=operation_id,
+            intent_digest=intent_digest,
+            intent_payload=intent_payload,
+        )
+
+    def verify_receipt(self, receipt):
+        return self.inner.verify_receipt(receipt)
+
+    def applied_count(self) -> int:
+        return self.inner.applied_count()
+
+
 class SQLiteEffectExecutor:
     """A durable effect owner: mutate application state and persist receipt in one transaction."""
 
@@ -354,7 +383,7 @@ def _quorum_for_test() -> Ed25519QuorumCluster:
 
 
 def test_continuity_stage_can_use_durable_effect_owner_and_recover(tmp_path: Path) -> None:
-    executor = SQLiteEffectExecutor(tmp_path / "pipeline-effect.sqlite")
+    executor = ClaimCheckingSQLiteEffectExecutor(tmp_path / "pipeline-effect.sqlite")
     state_dir = tmp_path / "pipeline-state"
     initial_input = {"amount": 23}
     stage = ContinuityStageSpec(
@@ -363,6 +392,7 @@ def test_continuity_stage_can_use_durable_effect_owner_and_recover(tmp_path: Pat
         effect_executor=executor,
         effect_intent_builder=lambda value, source_fp, target_fp: {
             "amount": value["amount"],
+            "claim": {"operation_id": "resource-effect:durable-pipeline:external-write"},
             "source_fp": source_fp,
             "target_fp": target_fp,
         },
@@ -379,6 +409,9 @@ def test_continuity_stage_can_use_durable_effect_owner_and_recover(tmp_path: Pat
     )
     assert first["final_value"] == {"value": 23}
     assert executor.applied_count() == 1
+    assert executor.last_pipeline_operation_id == "durable-pipeline:stage:0:external-write"
+    assert executor.last_resource_effect_id == "resource-effect:durable-pipeline:external-write"
+    assert executor.last_pipeline_operation_id != executor.last_resource_effect_id
 
     # Simulate a restored/rolled-back pipeline checkpoint while the effect and
     # effect-owner receipt remain durable. The same stage identity must replay
