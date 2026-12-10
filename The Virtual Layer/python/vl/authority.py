@@ -39,9 +39,19 @@ class AuthorityRefusedError(PermissionError):
     """Raised when ReceiverHypervisor, CAS register, Quorum, or Continuity Lineage refuses an action."""
 
 
+class EffectExecutionReceiptLike(Protocol):
+    """Structural receipt contract; effect owners need not import this package."""
+
+    operation_id: str
+    intent_digest: str
+    effect_receipt_digest: str
+    result: Any
+    executed_now: bool
+
+
 @dataclass(frozen=True)
 class EffectExecutionReceipt:
-    """Effect-owner receipt binding one durable effect result to its operation and intent."""
+    """Reference receipt implementation for local effect owners."""
 
     operation_id: str
     intent_digest: str
@@ -63,9 +73,9 @@ class DurableEffectExecutor(Protocol):
 
     def execute_or_replay(
         self, *, operation_id: str, intent_digest: str, intent_payload: Any
-    ) -> EffectExecutionReceipt: ...
+    ) -> EffectExecutionReceiptLike: ...
 
-    def verify_receipt(self, receipt: EffectExecutionReceipt) -> bool: ...
+    def verify_receipt(self, receipt: EffectExecutionReceiptLike) -> bool: ...
 
 
 # ============================================================================
@@ -604,30 +614,38 @@ class EffectLedger:
             receipt = execute(
                 operation_id=op_id, intent_digest=intent_dg, intent_payload=intent_payload
             )
-            if not isinstance(receipt, EffectExecutionReceipt):
-                raise AuthorityRefusedError("Effect executor returned an invalid receipt type")
+            try:
+                receipt_operation_id = receipt.operation_id
+                receipt_intent_digest = receipt.intent_digest
+                receipt_digest = receipt.effect_receipt_digest
+                receipt_result = receipt.result
+                receipt_executed_now = receipt.executed_now
+            except AttributeError as exc:
+                raise AuthorityRefusedError(
+                    "Effect executor returned an object without the durable receipt fields"
+                ) from exc
             if (
-                receipt.operation_id != op_id
-                or receipt.intent_digest != intent_dg
-                or not self._valid_digest(receipt.effect_receipt_digest)
-                or type(receipt.executed_now) is not bool
+                receipt_operation_id != op_id
+                or receipt_intent_digest != intent_dg
+                or not self._valid_digest(receipt_digest)
+                or type(receipt_executed_now) is not bool
                 or verify(receipt) is not True
             ):
                 raise AuthorityRefusedError(f"Effect executor returned an invalid or unverified receipt for {op_id!r}!")
             applied_rec = {
-                "effect_receipt_digest": receipt.effect_receipt_digest,
+                "effect_receipt_digest": receipt_digest,
                 "intent_digest": intent_dg,
                 "op_id": op_id,
                 "phase": "EFFECT_APPLIED",
-                "result": receipt.result,
+                "result": receipt_result,
             }
             self._append_record(applied_rec)
             self._effect_applied[op_id] = applied_rec
             self._commit_locked(
-                op_id, intent_dg, receipt.result,
-                effect_receipt_digest=receipt.effect_receipt_digest,
+                op_id, intent_dg, receipt_result,
+                effect_receipt_digest=receipt_digest,
             )
-            return receipt.result, receipt.executed_now
+            return receipt_result, receipt_executed_now
 
 
 # ============================================================================
