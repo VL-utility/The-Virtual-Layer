@@ -45,7 +45,7 @@ The v2 commit receipt is:
 H(\text{opID},\text{intentDigest},\text{effectReceiptDigest},\text{result}).
 ]
 
-Legacy pure-operation commits retain the v1 receipt form. WAL replay verifies that an effect-backed commit has a preceding matching `EFFECT_APPLIED` record with the same intent, receipt digest and result. A v1 commit cannot skip over an effect-applied record.
+Legacy pure-operation commits retain the v1 receipt form. WAL replay verifies that an effect-backed commit has a preceding matching `EFFECT_APPLIED` record with the same intent, receipt digest and result. A v1 commit cannot skip over an effect-applied record. The v2 commit receipt binds the operation ID, intent digest, effect receipt digest and selected result using the `vl.wal-commit.v2` domain.
 
 ## Recovery behavior at each failure cut
 
@@ -54,14 +54,18 @@ Legacy pure-operation commits retain the v1 receipt form. WAL replay verifies th
 | No `INTENT` | A new attempt may begin. |
 | `INTENT` only | Ask the effect owner to execute-or-replay. If it already committed the effect, it must return the prior receipt without applying the effect again. |
 | `INTENT` + `EFFECT_APPLIED` | Verify the stored receipt with the effect owner, then write the outer `COMMIT` without calling the effect again. |
-| `INTENT` + `EFFECT_APPLIED` + `COMMIT` | Return the previously committed result. |
+| `INTENT` + `EFFECT_APPLIED` + `COMMIT` | Verify the committed receipt with the effect owner, then return the previously committed result. |
 
-The tests inject real subprocess termination at both critical boundaries:
+The tests inject real subprocess termination at four boundaries:
 
 - after the effect owner transaction commits but before the outer `EFFECT_APPLIED` record is written;
-- after the outer `EFFECT_APPLIED` record is fsynced but before the outer `COMMIT` is written.
+- after the outer `EFFECT_APPLIED` record is fsynced but before the outer `COMMIT` is written;
+- during a torn final `EFFECT_APPLIED` JSONL frame;
+- during a torn final `COMMIT` JSONL frame.
 
-The SQLite test effect owner atomically updates its application state and stores its operation receipt in one transaction. Recovery must observe exactly one application of the effect in both scenarios, return the original result, and reject reuse of the operation ID with a different intent.
+A JSONL record is treated as durable only when its final LF delimiter is present. Recovery validates every complete prefix record, truncates only an incomplete final suffix, and then resumes from the last valid phase. The SQLite test effect owner atomically updates its application state and stores its operation receipt in one transaction. Recovery must observe exactly one application of the effect in all four scenarios, return the original result, and reject reuse of the operation ID with a different intent.
+
+The test suite also checks protocol separation: a pure legacy commit cannot be replayed as an external effect, an effect-backed commit cannot be replayed through the legacy callback interface, and every committed external replay revalidates its receipt with the effect owner.
 
 ## Compatibility and limits
 
