@@ -138,6 +138,15 @@ existing trust and host-attestation limits remain in force.
 - `effect_executor=...` for an externally effectful stage with a durable
   effect owner.
 
+An optional `effect_intent_builder(input, source_ground, target_ground)`
+constructs the executor-specific intent mapping. This is important when the
+pipeline operation ID differs from the resource's semantic effect ID. The
+outer WAL hashes the full built payload with the outer operation ID; the
+effect owner verifies that digest and separately enforces its own typed effect
+identity. E-CPU's `PublishedGroundEffect` is one example: its claim ID is
+derived from the resource/plan/stage, while the outer pipeline uses its own
+pipeline/stage operation ID.
+
 The `GenesisContinuityRunner` dispatches through the corresponding ledger
 method. This lets a pipeline use the same stage identity and source/target
 ground binding while avoiding the false assumption that a local pipeline WAL
