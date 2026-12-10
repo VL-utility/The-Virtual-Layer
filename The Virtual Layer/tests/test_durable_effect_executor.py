@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
+from types import SimpleNamespace
 
 import pytest
 
@@ -410,3 +411,44 @@ def test_continuity_stage_requires_exactly_one_execution_mechanism() -> None:
         ContinuityStageSpec("invalid-none", "ground.none")
     with pytest.raises(ValueError):
         ContinuityStageSpec("invalid-both", "ground.both", lambda value: value, object())
+
+
+def test_effect_ledger_accepts_foreign_structural_receipt_type(tmp_path: Path) -> None:
+    """A repository-local receipt dataclass can implement the protocol without importing this module."""
+    effect_owner = SQLiteEffectExecutor(tmp_path / "foreign-effect.sqlite")
+
+    class ForeignReceiptExecutor:
+        def execute_or_replay(self, *, operation_id, intent_digest, intent_payload):
+            receipt = effect_owner.execute_or_replay(
+                operation_id=operation_id,
+                intent_digest=intent_digest,
+                intent_payload=intent_payload,
+            )
+            return SimpleNamespace(
+                operation_id=receipt.operation_id,
+                intent_digest=receipt.intent_digest,
+                effect_receipt_digest=receipt.effect_receipt_digest,
+                result=receipt.result,
+                executed_now=receipt.executed_now,
+            )
+
+        def verify_receipt(self, receipt):
+            return effect_owner.verify_receipt(receipt)
+
+    ledger = EffectLedger(tmp_path / "foreign-receipt.wal.jsonl")
+    executor = ForeignReceiptExecutor()
+    first, executed = ledger.execute_with_durable_effect_executor(
+        "foreign-operation",
+        {"amount": 31},
+        executor,
+    )
+    replay, replayed = ledger.execute_with_durable_effect_executor(
+        "foreign-operation",
+        {"amount": 31},
+        executor,
+    )
+    assert first == replay == {"value": 31}
+    assert executed is True
+    assert replayed is False
+    assert effect_owner.applied_count() == 1
+    assert ledger.is_committed("foreign-operation")
