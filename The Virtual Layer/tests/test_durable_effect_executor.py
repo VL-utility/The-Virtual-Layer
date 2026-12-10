@@ -361,6 +361,11 @@ def test_continuity_stage_can_use_durable_effect_owner_and_recover(tmp_path: Pat
         stage_id="external-write",
         target_ground_fingerprint="ground.external-write.v1",
         effect_executor=executor,
+        effect_intent_builder=lambda value, source_fp, target_fp: {
+            "amount": value["amount"],
+            "source_fp": source_fp,
+            "target_fp": target_fp,
+        },
     )
 
     first_runner = GenesisContinuityRunner(
@@ -411,6 +416,11 @@ def test_continuity_stage_requires_exactly_one_execution_mechanism() -> None:
         ContinuityStageSpec("invalid-none", "ground.none")
     with pytest.raises(ValueError):
         ContinuityStageSpec("invalid-both", "ground.both", lambda value: value, object())
+    with pytest.raises(ValueError):
+        ContinuityStageSpec(
+            "invalid-builder", "ground.builder", lambda value: value,
+            effect_intent_builder=lambda value, source, target: {"value": value},
+        )
 
 
 def test_effect_ledger_accepts_foreign_structural_receipt_type(tmp_path: Path) -> None:
