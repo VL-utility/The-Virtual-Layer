@@ -139,7 +139,7 @@ class FileVisorEffectOwnerIntegrationTests(unittest.TestCase):
             ),
             outer_digest,
         )
-        self.assertTrue(executor.store.get(self.artifact) == ARTIFACT_BYTES)
+        self.assertTrue(executor.artifacts.get(self.artifact) == ARTIFACT_BYTES)
         self.assertEqual(executor.ledger.pending_publications(), ())
         self.assertTrue(runner.ledger.is_committed(operation_id))
         self.assertEqual(len(result["receipts"]), 1)
@@ -225,8 +225,8 @@ class FileVisorEffectOwnerIntegrationTests(unittest.TestCase):
 
         # The resource owner is independently reconstructed from its journal
         # and artifact store, while the outer VL ledger still contains INTENT.
-        bytes_after_effect_commit = self.store.used_bytes
         reopened_store = ArtifactStore(self.store_root)
+        bytes_after_effect_commit = reopened_store.used_bytes
         executor = ArtifactPublicationExecutor(self.filevisor_root, reopened_store)
         internal_id = executor._internal_operation_id(
             f"{PIPELINE_ID}:stage:0:{STAGE_ID}"
