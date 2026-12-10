@@ -27,7 +27,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: VL-utility/FileVisor
-          ref: c2e574ab7aacbc0e3042a85a01aa0f69e83ea323
+          ref: fc60216d6454a427e6ad896667b99e67c3098a5a
           path: deps/FileVisor
 
       - name: Set up Python
