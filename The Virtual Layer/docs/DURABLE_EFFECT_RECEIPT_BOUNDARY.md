@@ -124,11 +124,19 @@ checks its installed quorum fence before any new effect and validates a
 replayed operation against the exact saved claim and effect receipt.
 
 The E-CPU adapter is implemented independently in
-`mailcpu.fenced_effect_receiver`; it does not import VL. The corresponding
-draft review is [E-CPU PR #13](https://github.com/VL-utility/E-CPU/pull/13).
-This demonstrates the shared receipt contract across repository boundaries.
-The receiver still only authorizes its local fenced register resource; its
-existing trust and host-attestation limits remain in force.
+`mailcpu.fenced_effect_receiver`; it does not import VL. For separate
+processes, `AuthenticatedGroundEffectClient` exposes the same two methods
+over the existing mutual-TLS receiver service. It can be passed directly as
+the stage's `effect_executor`; the stage-specific builder supplies the
+published claim and any pipeline context. The receiver independently
+recomputes the shared `vl.wal-intent.v1` digest over the outer operation ID
+and full payload, while separately enforcing its semantic resource-effect ID.
+
+The corresponding draft review is
+[E-CPU PR #13](https://github.com/VL-utility/E-CPU/pull/13). This demonstrates
+the shared receipt contract across repository boundaries and an authenticated
+process boundary. The receiver still only authorizes its local fenced register
+resource; its existing trust and host-attestation limits remain in force.
 
 ## Continuity pipeline integration
 
