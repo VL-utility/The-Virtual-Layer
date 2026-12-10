@@ -1,0 +1,285 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+from vl.authority import (
+    AuthorityRefusedError,
+    DurableEffectExecutor,
+    EffectExecutionReceipt,
+    EffectLedger,
+)
+
+WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
+
+
+class SQLiteEffectExecutor:
+    """A durable effect owner: mutate application state and persist receipt in one transaction."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        with sqlite3.connect(self.path) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS effects (
+                    operation_id TEXT PRIMARY KEY,
+                    intent_digest TEXT NOT NULL,
+                    receipt_digest TEXT NOT NULL,
+                    result_json TEXT NOT NULL
+                )
+                """
+            )
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS application_state (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    applied_count INTEGER NOT NULL,
+                    value INTEGER NOT NULL
+                )
+                """
+            )
+            db.execute(
+                "INSERT OR IGNORE INTO application_state(singleton, applied_count, value) VALUES (1, 0, 0)"
+            )
+
+    def execute_or_replay(
+        self, *, operation_id: str, intent_digest: str, intent_payload: object
+    ) -> EffectExecutionReceipt:
+        with sqlite3.connect(self.path, timeout=10) as db:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT intent_digest, receipt_digest, result_json FROM effects WHERE operation_id = ?",
+                (operation_id,),
+            ).fetchone()
+            if existing is not None:
+                stored_intent, receipt_digest, result_json = existing
+                if stored_intent != intent_digest:
+                    raise AuthorityRefusedError("effect owner refused operation identity reuse")
+                result = json.loads(result_json)
+                db.commit()
+                return EffectExecutionReceipt(
+                    operation_id, intent_digest, receipt_digest, result, False
+                )
+
+            if not isinstance(intent_payload, dict) or type(intent_payload.get("amount")) is not int:
+                raise ValueError("test executor requires an integer amount")
+            row = db.execute(
+                "SELECT value FROM application_state WHERE singleton = 1"
+            ).fetchone()
+            current_value = row[0]
+            result = {"value": current_value + intent_payload["amount"]}
+            result_json = json.dumps(result, sort_keys=True, separators=(",", ":"))
+            receipt_material = json.dumps(
+                {
+                    "intent_digest": intent_digest,
+                    "operation_id": operation_id,
+                    "result": result,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            receipt_digest = hashlib.sha256(receipt_material).hexdigest()
+
+            # The externalized state mutation and its receipt are one SQLite commit.
+            db.execute(
+                "UPDATE application_state SET applied_count = applied_count + 1, value = ? WHERE singleton = 1",
+                (result["value"],),
+            )
+            db.execute(
+                "INSERT INTO effects(operation_id, intent_digest, receipt_digest, result_json) VALUES (?, ?, ?, ?)",
+                (operation_id, intent_digest, receipt_digest, result_json),
+            )
+            db.commit()
+            return EffectExecutionReceipt(
+                operation_id, intent_digest, receipt_digest, result, True
+            )
+
+    def verify_receipt(self, receipt: EffectExecutionReceipt) -> bool:
+        with sqlite3.connect(self.path, timeout=10) as db:
+            row = db.execute(
+                "SELECT intent_digest, receipt_digest, result_json FROM effects WHERE operation_id = ?",
+                (receipt.operation_id,),
+            ).fetchone()
+        if row is None:
+            return False
+        intent_digest, receipt_digest, result_json = row
+        return (
+            intent_digest == receipt.intent_digest
+            and receipt_digest == receipt.effect_receipt_digest
+            and json.loads(result_json) == receipt.result
+        )
+
+    def applied_count(self) -> int:
+        with sqlite3.connect(self.path) as db:
+            return db.execute(
+                "SELECT applied_count FROM application_state WHERE singleton = 1"
+            ).fetchone()[0]
+
+
+def _crash_worker_script(
+    *,
+    wal_path: Path,
+    effect_db: Path,
+    crash_cut: str,
+) -> str:
+    # Inline a self-contained effect owner so the helper process has no pytest
+    # object state and is a genuinely separate interpreter.
+    return textwrap.dedent(
+        f"""
+        import hashlib, json, os, sqlite3, sys
+        from pathlib import Path
+        sys.path.insert(0, {str(WORKSPACE_ROOT / "python")!r})
+        from vl.authority import EffectExecutionReceipt, EffectLedger
+
+        wal_path = Path({str(wal_path)!r})
+        effect_db = Path({str(effect_db)!r})
+
+        class Executor:
+            def __init__(self):
+                with sqlite3.connect(effect_db) as db:
+                    db.execute("PRAGMA journal_mode=WAL")
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute("CREATE TABLE IF NOT EXISTS effects (operation_id TEXT PRIMARY KEY, intent_digest TEXT NOT NULL, receipt_digest TEXT NOT NULL, result_json TEXT NOT NULL)")
+                    db.execute("CREATE TABLE IF NOT EXISTS app (singleton INTEGER PRIMARY KEY CHECK(singleton=1), count INTEGER NOT NULL, value INTEGER NOT NULL)")
+                    db.execute("INSERT OR IGNORE INTO app(singleton,count,value) VALUES (1,0,0)")
+
+            def execute_or_replay(self, *, operation_id, intent_digest, intent_payload):
+                with sqlite3.connect(effect_db, timeout=10) as db:
+                    db.execute("PRAGMA synchronous=FULL")
+                    db.execute("BEGIN IMMEDIATE")
+                    row = db.execute("SELECT intent_digest,receipt_digest,result_json FROM effects WHERE operation_id=?", (operation_id,)).fetchone()
+                    if row is not None:
+                        old_intent, receipt_digest, result_json = row
+                        if old_intent != intent_digest:
+                            raise RuntimeError("conflicting operation identity")
+                        db.commit()
+                        return EffectExecutionReceipt(operation_id,intent_digest,receipt_digest,json.loads(result_json),False)
+                    current = db.execute("SELECT value FROM app WHERE singleton=1").fetchone()[0]
+                    result = {{"value": current + intent_payload["amount"]}}
+                    result_json = json.dumps(result,sort_keys=True,separators=(",",":"))
+                    material = json.dumps({{"intent_digest":intent_digest,"operation_id":operation_id,"result":result}},sort_keys=True,separators=(",",":")).encode()
+                    receipt_digest = hashlib.sha256(material).hexdigest()
+                    db.execute("UPDATE app SET count=count+1,value=? WHERE singleton=1", (result["value"],))
+                    db.execute("INSERT INTO effects VALUES (?,?,?,?)", (operation_id,intent_digest,receipt_digest,result_json))
+                    db.commit()
+                    return EffectExecutionReceipt(operation_id,intent_digest,receipt_digest,result,True)
+
+            def verify_receipt(self, receipt):
+                with sqlite3.connect(effect_db) as db:
+                    row = db.execute("SELECT intent_digest,receipt_digest,result_json FROM effects WHERE operation_id=?", (receipt.operation_id,)).fetchone()
+                return row is not None and row[0] == receipt.intent_digest and row[1] == receipt.effect_receipt_digest and json.loads(row[2]) == receipt.result
+
+        ledger = EffectLedger(wal_path)
+        original_append = ledger._append_record
+
+        def crash_at_cut(record):
+            phase = record.get("phase")
+            if {crash_cut!r} == "after_effect_owner_commit" and phase == "EFFECT_APPLIED":
+                os._exit(74)  # effect owner has committed; outer WAL has only INTENT
+            if {crash_cut!r} == "after_outer_effect_applied" and phase == "COMMIT":
+                os._exit(75)  # outer EFFECT_APPLIED is durable; outer COMMIT is absent
+            original_append(record)
+
+        ledger._append_record = crash_at_cut
+        ledger.execute_with_durable_effect_executor(
+            "operation-atomic-1", {{"amount": 17}}, Executor()
+        )
+        raise SystemExit("fault injection did not trigger")
+        """
+    )
+
+
+@pytest.mark.parametrize(
+    ("crash_cut", "expected_exit"),
+    [
+        ("after_effect_owner_commit", 74),
+        ("after_outer_effect_applied", 75),
+    ],
+)
+def test_external_effect_recovery_does_not_reapply_committed_effect(
+    tmp_path: Path, crash_cut: str, expected_exit: int
+) -> None:
+    wal_path = tmp_path / f"{crash_cut}.wal.jsonl"
+    effect_db = tmp_path / f"{crash_cut}.effect.sqlite"
+    helper = tmp_path / f"{crash_cut}.py"
+    helper.write_text(
+        _crash_worker_script(wal_path=wal_path, effect_db=effect_db, crash_cut=crash_cut),
+        encoding="utf-8",
+    )
+
+    child = subprocess.run(
+        [sys.executable, str(helper)],
+        cwd=WORKSPACE_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert child.returncode == expected_exit, child.stderr
+
+    # Reconstruct the outer ledger and effect-owner client in a fresh interpreter
+    # context. The effect owner is the durable source of truth for the result.
+    ledger = EffectLedger(wal_path)
+    executor = SQLiteEffectExecutor(effect_db)
+    result, executed_now = ledger.execute_with_durable_effect_executor(
+        "operation-atomic-1", {"amount": 17}, executor
+    )
+
+    assert result == {"value": 17}
+    assert executed_now is False
+    assert executor.applied_count() == 1
+    assert ledger.is_committed("operation-atomic-1")
+    assert ledger.get_committed_result("operation-atomic-1") == result
+
+    # The same operation identity cannot be reinterpreted with another intent.
+    with pytest.raises(AuthorityRefusedError):
+        ledger.execute_with_durable_effect_executor(
+            "operation-atomic-1", {"amount": 18}, executor
+        )
+    assert executor.applied_count() == 1
+
+
+def test_durable_executor_receipt_replay_is_idempotent(tmp_path: Path) -> None:
+    executor = SQLiteEffectExecutor(tmp_path / "effect.sqlite")
+    first = executor.execute_or_replay(
+        operation_id="standalone-op",
+        intent_digest="a" * 64,
+        intent_payload={"amount": 9},
+    )
+    replay = executor.execute_or_replay(
+        operation_id="standalone-op",
+        intent_digest="a" * 64,
+        intent_payload={"amount": 9},
+    )
+    assert first.result == replay.result == {"value": 9}
+    assert first.effect_receipt_digest == replay.effect_receipt_digest
+    assert first.executed_now is True
+    assert replay.executed_now is False
+    assert executor.applied_count() == 1
+    assert executor.verify_receipt(replay) is True
+
+
+def test_legacy_callback_path_remains_explicitly_for_pure_operations(tmp_path: Path) -> None:
+    ledger = EffectLedger(tmp_path / "pure.wal.jsonl")
+    calls = []
+    result, executed = ledger.execute_idempotent(
+        "pure-op", {"kind": "deterministic", "input": 4},
+        lambda: calls.append(1) or 8,
+    )
+    replay, replayed = ledger.execute_idempotent(
+        "pure-op", {"kind": "deterministic", "input": 4},
+        lambda: calls.append(2) or 99,
+    )
+    assert result == replay == 8
+    assert executed is True
+    assert replayed is False
+    assert calls == [1]
