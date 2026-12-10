@@ -151,8 +151,8 @@ def _crash_worker_script(
                     db.execute("PRAGMA journal_mode=WAL")
                     db.execute("PRAGMA synchronous=FULL")
                     db.execute("CREATE TABLE IF NOT EXISTS effects (operation_id TEXT PRIMARY KEY, intent_digest TEXT NOT NULL, receipt_digest TEXT NOT NULL, result_json TEXT NOT NULL)")
-                    db.execute("CREATE TABLE IF NOT EXISTS app (singleton INTEGER PRIMARY KEY CHECK(singleton=1), count INTEGER NOT NULL, value INTEGER NOT NULL)")
-                    db.execute("INSERT OR IGNORE INTO app(singleton,count,value) VALUES (1,0,0)")
+                    db.execute("CREATE TABLE IF NOT EXISTS application_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), applied_count INTEGER NOT NULL, value INTEGER NOT NULL)")
+                    db.execute("INSERT OR IGNORE INTO application_state(singleton,applied_count,value) VALUES (1,0,0)")
 
             def execute_or_replay(self, *, operation_id, intent_digest, intent_payload):
                 with sqlite3.connect(effect_db, timeout=10) as db:
@@ -165,12 +165,12 @@ def _crash_worker_script(
                             raise RuntimeError("conflicting operation identity")
                         db.commit()
                         return EffectExecutionReceipt(operation_id,intent_digest,receipt_digest,json.loads(result_json),False)
-                    current = db.execute("SELECT value FROM app WHERE singleton=1").fetchone()[0]
+                    current = db.execute("SELECT value FROM application_state WHERE singleton=1").fetchone()[0]
                     result = {{"value": current + intent_payload["amount"]}}
                     result_json = json.dumps(result,sort_keys=True,separators=(",",":"))
                     material = json.dumps({{"intent_digest":intent_digest,"operation_id":operation_id,"result":result}},sort_keys=True,separators=(",",":")).encode()
                     receipt_digest = hashlib.sha256(material).hexdigest()
-                    db.execute("UPDATE app SET count=count+1,value=? WHERE singleton=1", (result["value"],))
+                    db.execute("UPDATE application_state SET applied_count=applied_count+1,value=? WHERE singleton=1", (result["value"],))
                     db.execute("INSERT INTO effects VALUES (?,?,?,?)", (operation_id,intent_digest,receipt_digest,result_json))
                     db.commit()
                     return EffectExecutionReceipt(operation_id,intent_digest,receipt_digest,result,True)
