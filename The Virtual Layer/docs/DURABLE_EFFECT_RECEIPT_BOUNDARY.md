@@ -138,6 +138,23 @@ the shared receipt contract across repository boundaries and an authenticated
 process boundary. The receiver still only authorizes its local fenced register
 resource; its existing trust and host-attestation limits remain in force.
 
+## Cross-repository effect owner: FileVisor
+
+FileVisor's `ArtifactPublicationExecutor` implements the same structural
+receipt interface for a narrower resource effect: a durable mapping from an
+outer operation ID to an already-retained immutable content-addressed
+artifact. It uses FileVisor's verified journal, checkpoint-bounded recovery,
+and content-addressed object store. Its stage intent can include the artifact
+reference, source/target ground fingerprints, and an input commitment; those
+fields are all covered by the same `vl.wal-intent.v1` digest. The artifact
+content digest remains the semantic effect identity, so distinct caller
+operations may converge on the same immutable object.
+
+The implementation is in
+[FileVisor PR #1](https://github.com/VL-utility/FileVisor/pull/1). Its current
+CI API has not emitted a workflow run or status check, so its tests remain
+unverified; the PR is kept in draft. This adapter does not claim exactly-once
+behavior for arbitrary downstream file or remote effects.
 ## Continuity pipeline integration
 
 `ContinuityStageSpec` now supports exactly one execution mechanism:
