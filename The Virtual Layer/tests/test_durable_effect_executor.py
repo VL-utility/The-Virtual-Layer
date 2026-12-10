@@ -436,7 +436,7 @@ def test_effect_ledger_accepts_foreign_structural_receipt_type(tmp_path: Path) -
                 separators=(",", ":"),
                 allow_nan=False,
             ).encode("utf-8")
-            expected = hashlib.sha256(b"vl.wal-intent.v1\\x00" + encoded).hexdigest()
+            expected = hashlib.sha256(b"vl.wal-intent.v1\x00" + encoded).hexdigest()
             if intent_digest != expected:
                 raise AuthorityRefusedError("foreign executor rejected an unbound intent digest")
             receipt = effect_owner.execute_or_replay(
