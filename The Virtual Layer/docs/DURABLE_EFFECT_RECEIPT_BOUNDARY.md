@@ -39,7 +39,7 @@ The new public types in `vl.authority` are:
 - `EffectLedger.execute_with_durable_effect_executor`: receiver-side
   execution and recovery entry point.
 
-The effect owner implements:
+The effect owner implements a structural receipt protocol:
 
 ```python
 execute_or_replay(
@@ -47,10 +47,14 @@ execute_or_replay(
     operation_id: str,
     intent_digest: str,
     intent_payload: Any,
-) -> EffectExecutionReceipt
+) -> EffectExecutionReceiptLike
 
-verify_receipt(receipt: EffectExecutionReceipt) -> bool
+verify_receipt(receipt: EffectExecutionReceiptLike) -> bool
 ```
+
+The local `EffectExecutionReceipt` dataclass is a reference implementation;
+the ledger accepts any object exposing the same five receipt fields. The
+effect owner does not need to import the Virtual Layer package.
 
 Its required behavior is stronger than returning a hash:
 
@@ -108,6 +112,23 @@ The tests assert one application-state mutation across each recovery, exact
 result replay, refusal of a different intent under the same operation ID, and
 refusal to replay external records through the pure-callback API. They also
 verify that an untrusted/forged receipt is rejected.
+
+## Cross-repository effect owner: E-CPU
+
+E-CPU's `FencedGroundEffectReceiver` now implements the same structural
+protocol. It accepts an exact `{"claim": PublishedGroundEffect.to_dict()}`
+intent, binds the caller's intent digest and operation ID to that typed claim,
+and persists the intent record, local register mutation, effect log and
+protocol receipt in one SQLite `BEGIN IMMEDIATE` transaction. The receiver
+checks its installed quorum fence before any new effect and validates a
+replayed operation against the exact saved claim and effect receipt.
+
+The E-CPU adapter is implemented independently in
+`mailcpu.fenced_effect_receiver`; it does not import VL. The corresponding
+draft review is [E-CPU PR #13](https://github.com/VL-utility/E-CPU/pull/13).
+This demonstrates the shared receipt contract across repository boundaries.
+The receiver still only authorizes its local fenced register resource; its
+existing trust and host-attestation limits remain in force.
 
 ## Continuity pipeline integration
 
