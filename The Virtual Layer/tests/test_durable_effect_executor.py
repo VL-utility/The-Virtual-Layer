@@ -245,6 +245,8 @@ def test_external_effect_recovery_does_not_reapply_committed_effect(
     ledger = EffectLedger(wal_path)
     executor = SQLiteEffectExecutor(effect_db)
     if crash_cut == "after_outer_effect_applied":
+        assert "operation-atomic-1" in ledger._effect_applied
+        assert not ledger.is_committed("operation-atomic-1")
         # The compatibility callback path has no authority to verify an
         # effect-owner receipt, so it must not complete this recovery cut.
         with pytest.raises(AuthorityRefusedError):
@@ -260,7 +262,7 @@ def test_external_effect_recovery_does_not_reapply_committed_effect(
     assert executor.applied_count() == 1
     assert ledger.is_committed("operation-atomic-1")
     assert ledger.get_committed_result("operation-atomic-1") == result
-    assert wal_path.read_bytes().endswith(b"\\n")
+    assert wal_path.read_bytes().endswith(b"\n")
 
     # The same operation identity cannot be reinterpreted with another intent.
     with pytest.raises(AuthorityRefusedError):
