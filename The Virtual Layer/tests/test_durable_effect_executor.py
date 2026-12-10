@@ -189,6 +189,18 @@ def _crash_worker_script(
                 os._exit(74)  # effect owner has committed; outer WAL has only INTENT
             if {crash_cut!r} == "after_outer_effect_applied" and phase == "COMMIT":
                 os._exit(75)  # outer EFFECT_APPLIED is durable; outer COMMIT is absent
+            if {crash_cut!r} == "torn_effect_applied" and phase == "EFFECT_APPLIED":
+                with wal_path.open("ab") as stream:
+                    stream.write(b'{{"phase":"EFFECT_APPLIED"')
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os._exit(76)  # effect owner committed; the outer final frame is torn
+            if {crash_cut!r} == "torn_commit" and phase == "COMMIT":
+                with wal_path.open("ab") as stream:
+                    stream.write(b'{{"phase":"COMMIT"')
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os._exit(77)  # EFFECT_APPLIED is durable; the final COMMIT frame is torn
             original_append(record)
 
         ledger._append_record = crash_at_cut
@@ -205,6 +217,8 @@ def _crash_worker_script(
     [
         ("after_effect_owner_commit", 74),
         ("after_outer_effect_applied", 75),
+        ("torn_effect_applied", 76),
+        ("torn_commit", 77),
     ],
 )
 def test_external_effect_recovery_does_not_reapply_committed_effect(
@@ -246,6 +260,7 @@ def test_external_effect_recovery_does_not_reapply_committed_effect(
     assert executor.applied_count() == 1
     assert ledger.is_committed("operation-atomic-1")
     assert ledger.get_committed_result("operation-atomic-1") == result
+    assert wal_path.read_bytes().endswith(b"\\n")
 
     # The same operation identity cannot be reinterpreted with another intent.
     with pytest.raises(AuthorityRefusedError):
