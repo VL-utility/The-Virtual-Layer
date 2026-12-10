@@ -18,7 +18,7 @@ import os
 from pathlib import Path
 import threading
 import time
-from typing import Any
+from typing import Any, Protocol
 
 from vl.canonical import (
     GENESIS_DIGEST,
@@ -37,6 +37,45 @@ PAGE_SIZE_BYTES: int = 4096
 
 class AuthorityRefusedError(PermissionError):
     """Raised when ReceiverHypervisor, CAS register, Quorum, or Continuity Lineage refuses an action."""
+
+
+class EffectExecutionReceiptLike(Protocol):
+    """Structural receipt contract; effect owners need not import this package."""
+
+    operation_id: str
+    intent_digest: str
+    effect_receipt_digest: str
+    result: Any
+    executed_now: bool
+
+
+@dataclass(frozen=True)
+class EffectExecutionReceipt:
+    """Reference receipt implementation for local effect owners."""
+
+    operation_id: str
+    intent_digest: str
+    effect_receipt_digest: str
+    result: Any
+    executed_now: bool
+
+
+class DurableEffectExecutor(Protocol):
+    """Effect owner that atomically executes-or-replays by operation identity.
+
+    Implementations must persist the effect outcome and its receipt under the
+    same idempotency identity. A repeated call with the same operation_id and
+    intent_digest must return the exact prior result and receipt without
+    applying the effect again. Reuse of operation_id with a different intent
+    must be refused. verify_receipt must validate the receipt against that
+    durable effect-owner record.
+    """
+
+    def execute_or_replay(
+        self, *, operation_id: str, intent_digest: str, intent_payload: Any
+    ) -> EffectExecutionReceiptLike: ...
+
+    def verify_receipt(self, receipt: EffectExecutionReceiptLike) -> bool: ...
 
 
 # ============================================================================
@@ -261,7 +300,19 @@ class CasQuantumRegister:
 # ============================================================================
 
 class EffectLedger:
-    """Durable JSONL Write-Ahead Log guaranteeing zero duplicate side-effect execution across crashes."""
+    """Durable intent/result ledger with an explicit effect-owner receipt boundary.
+
+    The legacy execute_idempotent callback path is suitable for pure
+    deterministic computations or callbacks that independently deduplicate
+    their effects. It cannot, by itself, prevent a duplicate external effect if
+    the process crashes after the callback performs the effect but before this
+    ledger commits the result.
+
+    For non-idempotent external effects, use
+    execute_with_durable_effect_executor. Its effect owner must atomically
+    persist the side effect and its operation-bound receipt, so recovery can
+    request the same result without reapplying the effect.
+    """
 
     def __init__(self, wal_path: Path) -> None:
         self.wal_path = Path(wal_path)
@@ -270,9 +321,18 @@ class EffectLedger:
         self._lock_path = self.wal_path.with_name(f".{self.wal_path.name}.lock")
         self._synced_offset: int = 0
         self._intents: dict[str, dict[str, Any]] = {}
+        self._effect_applied: dict[str, dict[str, Any]] = {}
         self._committed: dict[str, dict[str, Any]] = {}
         if self.wal_path.is_file():
             self._replay_from_disk()
+
+    @staticmethod
+    def _valid_digest(value: Any) -> bool:
+        return (
+            isinstance(value, str)
+            and len(value) == 64
+            and all(character in "0123456789abcdef" for character in value)
+        )
 
     def _file_lock(self) -> Any:
         return advisory_file_lock(self._lock_path)
@@ -281,6 +341,7 @@ class EffectLedger:
         if not self.wal_path.is_file():
             if self._synced_offset > 0:
                 self._intents.clear()
+                self._effect_applied.clear()
                 self._committed.clear()
                 self._synced_offset = 0
             return
@@ -289,25 +350,97 @@ class EffectLedger:
             return
         if size < self._synced_offset:
             self._intents.clear()
+            self._effect_applied.clear()
             self._committed.clear()
             self._synced_offset = 0
         with self.wal_path.open("rb") as fh:
             fh.seek(self._synced_offset)
             chunk = fh.read()
-            new_end = fh.tell()
+        # A JSONL record is committed only when its trailing LF is present.
+        # Discard a torn final suffix, but parse and validate every complete
+        # prefix record before changing the file.
+        torn_tail = bool(chunk) and not chunk.endswith(b"\n")
+        if torn_tail:
+            last_newline = chunk.rfind(b"\n")
+            chunk = chunk[: last_newline + 1]
+        new_end = self._synced_offset + len(chunk)
         new_intents: dict[str, dict[str, Any]] = {}
+        new_effect_applied: dict[str, dict[str, Any]] = {}
         new_committed: dict[str, dict[str, Any]] = {}
         for raw_line in _iter_jsonl_raw_lines(chunk):
             rec = parse_strict_json(raw_line)
-            op_id = str(rec["op_id"])
-            phase = rec["phase"]
+            if not isinstance(rec, Mapping):
+                raise AuthorityRefusedError("WAL record must be an object")
+            op_id = rec.get("op_id")
+            phase = rec.get("phase")
+            if not isinstance(op_id, str) or not op_id:
+                raise AuthorityRefusedError("WAL record has an invalid operation identity")
             if phase == "INTENT":
-                new_intents[op_id] = rec
+                intent_digest = rec.get("intent_digest")
+                if not self._valid_digest(intent_digest):
+                    raise AuthorityRefusedError("WAL intent has an invalid digest")
+                previous = new_intents.get(op_id) or self._intents.get(op_id)
+                if previous is not None and previous.get("intent_digest") != intent_digest:
+                    raise AuthorityRefusedError(f"Conflicting intent records for op_id={op_id!r}!")
+                new_intents[op_id] = dict(rec)
+            elif phase == "EFFECT_APPLIED":
+                intent = new_intents.get(op_id) or self._intents.get(op_id)
+                if intent is None or intent.get("intent_digest") != rec.get("intent_digest"):
+                    raise AuthorityRefusedError(
+                        f"WAL invariant violated: EFFECT_APPLIED without matching INTENT for {op_id!r}!"
+                    )
+                if not self._valid_digest(rec.get("effect_receipt_digest")):
+                    raise AuthorityRefusedError("WAL effect receipt digest is invalid")
+                previous = new_effect_applied.get(op_id) or self._effect_applied.get(op_id)
+                if previous is not None:
+                    raise AuthorityRefusedError(f"Duplicate EFFECT_APPLIED record for op_id={op_id!r}!")
+                new_effect_applied[op_id] = dict(rec)
             elif phase == "COMMIT":
-                if op_id not in self._intents and op_id not in new_intents:
-                    raise AuthorityRefusedError(f"WAL invariant violated: COMMIT without prior INTENT for {op_id!r}!")
-                new_committed[op_id] = rec
+                intent = new_intents.get(op_id) or self._intents.get(op_id)
+                if intent is None or intent.get("intent_digest") != rec.get("intent_digest"):
+                    raise AuthorityRefusedError(f"WAL invariant violated: COMMIT without matching INTENT for {op_id!r}!")
+                effect_receipt_digest = rec.get("effect_receipt_digest")
+                if effect_receipt_digest is not None:
+                    effect_record = new_effect_applied.get(op_id) or self._effect_applied.get(op_id)
+                    if (
+                        effect_record is None
+                        or effect_record.get("intent_digest") != rec.get("intent_digest")
+                        or effect_record.get("effect_receipt_digest") != effect_receipt_digest
+                        or effect_record.get("result") != rec.get("result")
+                    ):
+                        raise AuthorityRefusedError(
+                            f"WAL invariant violated: COMMIT does not match EFFECT_APPLIED for {op_id!r}!"
+                        )
+                    expected_receipt = domain_digest(
+                        "vl.wal-commit.v2",
+                        {
+                            "effect_receipt_digest": effect_receipt_digest,
+                            "intent_digest": rec["intent_digest"],
+                            "op_id": op_id,
+                            "result": rec.get("result"),
+                        },
+                    )
+                else:
+                    if op_id in new_effect_applied or op_id in self._effect_applied:
+                        raise AuthorityRefusedError(
+                            f"WAL v1 COMMIT cannot bypass EFFECT_APPLIED for {op_id!r}!"
+                        )
+                    expected_receipt = domain_digest(
+                        "vl.wal-commit.v1",
+                        {"intent_digest": rec["intent_digest"], "op_id": op_id, "result": rec.get("result")},
+                    )
+                if rec.get("receipt_digest") != expected_receipt:
+                    raise AuthorityRefusedError(f"WAL COMMIT receipt mismatch for {op_id!r}!")
+                if op_id in new_committed or op_id in self._committed:
+                    raise AuthorityRefusedError(f"Duplicate COMMIT record for op_id={op_id!r}!")
+                new_committed[op_id] = dict(rec)
+        if torn_tail:
+            with self.wal_path.open("r+b") as fh:
+                fh.truncate(new_end)
+                fh.flush()
+                os.fsync(fh.fileno())
         self._intents.update(new_intents)
+        self._effect_applied.update(new_effect_applied)
         self._committed.update(new_committed)
         self._synced_offset = new_end
 
@@ -325,6 +458,53 @@ class EffectLedger:
                 os.fsync(fh.fileno())
                 self._synced_offset = os.fstat(fh.fileno()).st_size
 
+    def _ensure_intent_locked(self, op_id: str, intent_digest: str) -> None:
+        existing = self._intents.get(op_id)
+        if existing is not None:
+            if existing.get("intent_digest") != intent_digest:
+                raise AuthorityRefusedError(f"Conflicting uncommitted intent under op_id={op_id!r}!")
+            return
+        intent_rec = {"intent_digest": intent_digest, "op_id": op_id, "phase": "INTENT"}
+        self._append_record(intent_rec)
+        self._intents[op_id] = intent_rec
+
+    def _commit_locked(
+        self, op_id: str, intent_digest: str, result: Any, *, effect_receipt_digest: str | None = None
+    ) -> dict[str, Any]:
+        if effect_receipt_digest is None:
+            receipt_digest = domain_digest(
+                "vl.wal-commit.v1",
+                {"intent_digest": intent_digest, "op_id": op_id, "result": result},
+            )
+            commit_rec = {
+                "intent_digest": intent_digest,
+                "op_id": op_id,
+                "phase": "COMMIT",
+                "receipt_digest": receipt_digest,
+                "result": result,
+            }
+        else:
+            receipt_digest = domain_digest(
+                "vl.wal-commit.v2",
+                {
+                    "effect_receipt_digest": effect_receipt_digest,
+                    "intent_digest": intent_digest,
+                    "op_id": op_id,
+                    "result": result,
+                },
+            )
+            commit_rec = {
+                "effect_receipt_digest": effect_receipt_digest,
+                "intent_digest": intent_digest,
+                "op_id": op_id,
+                "phase": "COMMIT",
+                "receipt_digest": receipt_digest,
+                "result": result,
+            }
+        self._append_record(commit_rec)
+        self._committed[op_id] = commit_rec
+        return commit_rec
+
     def is_committed(self, op_id: str) -> bool:
         with self._lock, self._file_lock():
             self._sync_from_disk_locked()
@@ -336,34 +516,136 @@ class EffectLedger:
             return self._committed[op_id]["result"]
 
     def execute_idempotent(self, op_id: str, intent_payload: Any, effect_fn: Callable[[], Any]) -> tuple[Any, bool]:
-        """Execute `effect_fn` at most once per `op_id`. Returns `(result, executed_now)`."""
+        """Run a pure/idempotent callback; arbitrary external effects need the durable executor API.
+
+        This compatibility path records INTENT and COMMIT, but cannot close a
+        crash after an external effect occurs and before COMMIT is fsynced.
+        The callback must therefore be pure or independently idempotent under
+        op_id. Use execute_with_durable_effect_executor for external effects.
+        """
         intent_dg = domain_digest("vl.wal-intent.v1", {"intent": intent_payload, "op_id": op_id})
         with self._lock, self._file_lock():
             self._sync_from_disk_locked()
             if op_id in self._committed:
-                if self._committed[op_id]["intent_digest"] != intent_dg:
+                committed = self._committed[op_id]
+                if committed["intent_digest"] != intent_dg:
                     raise AuthorityRefusedError(f"Conflicting intent payload replayed under op_id={op_id!r}!")
-                return self._committed[op_id]["result"], False
+                if committed.get("effect_receipt_digest") is not None:
+                    raise AuthorityRefusedError(
+                        f"Operation {op_id!r} was committed through a durable effect owner; "
+                        "replay it through execute_with_durable_effect_executor."
+                    )
+                return committed["result"], False
 
-            if op_id not in self._intents:
-                intent_rec = {"intent_digest": intent_dg, "op_id": op_id, "phase": "INTENT"}
-                self._append_record(intent_rec)
-                self._intents[op_id] = intent_rec
-            elif self._intents[op_id]["intent_digest"] != intent_dg:
-                raise AuthorityRefusedError(f"Conflicting uncommitted intent under op_id={op_id!r}!")
+            self._ensure_intent_locked(op_id, intent_dg)
+            applied = self._effect_applied.get(op_id)
+            if applied is not None:
+                raise AuthorityRefusedError(
+                    f"Operation {op_id!r} has an effect-owner receipt; "
+                    "resume through execute_with_durable_effect_executor so its authority can verify the receipt."
+                )
 
             result = effect_fn()
-            rcpt_dg = domain_digest("vl.wal-commit.v1", {"intent_digest": intent_dg, "op_id": op_id, "result": result})
-            commit_rec = {
+            self._commit_locked(op_id, intent_dg, result)
+            return result, True
+
+    def execute_with_durable_effect_executor(
+        self,
+        op_id: str,
+        intent_payload: Any,
+        executor: DurableEffectExecutor,
+    ) -> tuple[Any, bool]:
+        """Execute or replay an external effect through its own durable idempotency authority.
+
+        The executor must atomically bind op_id, intent_digest, effect outcome,
+        and receipt in its own durable store. If this process crashes after the
+        effect owner commits but before this WAL records EFFECT_APPLIED, the
+        executor must return the prior receipt on retry. If the WAL already has
+        EFFECT_APPLIED but lacks COMMIT, this ledger commits the stored result
+        without calling the executor again.
+        """
+        execute = getattr(executor, "execute_or_replay", None)
+        verify = getattr(executor, "verify_receipt", None)
+        if not callable(execute) or not callable(verify):
+            raise TypeError("executor must implement execute_or_replay and verify_receipt")
+        intent_dg = domain_digest("vl.wal-intent.v1", {"intent": intent_payload, "op_id": op_id})
+        with self._lock, self._file_lock():
+            self._sync_from_disk_locked()
+            if op_id in self._committed:
+                committed = self._committed[op_id]
+                if committed["intent_digest"] != intent_dg:
+                    raise AuthorityRefusedError(f"Conflicting intent payload replayed under op_id={op_id!r}!")
+                receipt_digest = committed.get("effect_receipt_digest")
+                if not self._valid_digest(receipt_digest):
+                    raise AuthorityRefusedError(
+                        f"Operation {op_id!r} was not committed with a durable effect-owner receipt."
+                    )
+                committed_receipt = EffectExecutionReceipt(
+                    operation_id=op_id,
+                    intent_digest=intent_dg,
+                    effect_receipt_digest=receipt_digest,
+                    result=committed["result"],
+                    executed_now=False,
+                )
+                if verify(committed_receipt) is not True:
+                    raise AuthorityRefusedError(
+                        f"Effect owner rejected committed receipt replay for {op_id!r}!"
+                    )
+                return committed["result"], False
+
+            self._ensure_intent_locked(op_id, intent_dg)
+            applied = self._effect_applied.get(op_id)
+            if applied is not None:
+                receipt = EffectExecutionReceipt(
+                    operation_id=op_id,
+                    intent_digest=intent_dg,
+                    effect_receipt_digest=applied["effect_receipt_digest"],
+                    result=applied["result"],
+                    executed_now=False,
+                )
+                if verify(receipt) is not True:
+                    raise AuthorityRefusedError(f"Effect owner rejected recovered receipt for {op_id!r}!")
+                self._commit_locked(
+                    op_id, intent_dg, applied["result"],
+                    effect_receipt_digest=applied["effect_receipt_digest"],
+                )
+                return applied["result"], False
+
+            receipt = execute(
+                operation_id=op_id, intent_digest=intent_dg, intent_payload=intent_payload
+            )
+            try:
+                receipt_operation_id = receipt.operation_id
+                receipt_intent_digest = receipt.intent_digest
+                receipt_digest = receipt.effect_receipt_digest
+                receipt_result = receipt.result
+                receipt_executed_now = receipt.executed_now
+            except AttributeError as exc:
+                raise AuthorityRefusedError(
+                    "Effect executor returned an object without the durable receipt fields"
+                ) from exc
+            if (
+                receipt_operation_id != op_id
+                or receipt_intent_digest != intent_dg
+                or not self._valid_digest(receipt_digest)
+                or type(receipt_executed_now) is not bool
+                or verify(receipt) is not True
+            ):
+                raise AuthorityRefusedError(f"Effect executor returned an invalid or unverified receipt for {op_id!r}!")
+            applied_rec = {
+                "effect_receipt_digest": receipt_digest,
                 "intent_digest": intent_dg,
                 "op_id": op_id,
-                "phase": "COMMIT",
-                "receipt_digest": rcpt_dg,
-                "result": result,
+                "phase": "EFFECT_APPLIED",
+                "result": receipt_result,
             }
-            self._append_record(commit_rec)
-            self._committed[op_id] = commit_rec
-            return result, True
+            self._append_record(applied_rec)
+            self._effect_applied[op_id] = applied_rec
+            self._commit_locked(
+                op_id, intent_dg, receipt_result,
+                effect_receipt_digest=receipt_digest,
+            )
+            return receipt_result, receipt_executed_now
 
 
 # ============================================================================
@@ -566,9 +848,24 @@ class Ed25519QuorumCluster:
 
 @dataclass(frozen=True)
 class ContinuityStageSpec:
+    """One pipeline stage backed by exactly one pure function or durable effect owner."""
+
     stage_id: str
     target_ground_fingerprint: str
-    fn: Callable[[Any], Any]
+    fn: Callable[[Any], Any] | None = None
+    effect_executor: DurableEffectExecutor | None = None
+    effect_intent_builder: Callable[[Any, str, str], Mapping[str, Any]] | None = None
+
+    def __post_init__(self) -> None:
+        if (self.fn is None) == (self.effect_executor is None):
+            raise ValueError("a stage must provide exactly one of fn or effect_executor")
+        if self.fn is not None and not callable(self.fn):
+            raise TypeError("stage fn must be callable")
+        if self.effect_intent_builder is not None:
+            if self.effect_executor is None:
+                raise ValueError("effect_intent_builder requires effect_executor")
+            if not callable(self.effect_intent_builder):
+                raise TypeError("effect_intent_builder must be callable")
 
 
 class GenesisContinuityRunner:
@@ -632,11 +929,31 @@ class GenesisContinuityRunner:
         for idx in range(len(receipts), len(stages)):
             st = stages[idx]
             op_id = f"{self.pipeline_id}:stage:{idx}:{st.stage_id}"
-            out_val, _ = self.ledger.execute_idempotent(
-                op_id,
-                {"input": cur_val, "source_fp": prev_ground_fp, "target_fp": st.target_ground_fingerprint},
-                lambda st_fn=st.fn, v=cur_val: st_fn(v),
-            )
+            intent_payload = {
+                "input": cur_val,
+                "source_fp": prev_ground_fp,
+                "target_fp": st.target_ground_fingerprint,
+            }
+            if st.effect_executor is not None:
+                if st.effect_intent_builder is not None:
+                    intent_payload = st.effect_intent_builder(
+                        cur_val, prev_ground_fp, st.target_ground_fingerprint
+                    )
+                    if not isinstance(intent_payload, Mapping):
+                        raise AuthorityRefusedError(
+                            f"Stage {st.stage_id!r} effect intent builder must return a mapping."
+                        )
+                out_val, _ = self.ledger.execute_with_durable_effect_executor(
+                    op_id, intent_payload, st.effect_executor
+                )
+            else:
+                if st.fn is None:
+                    raise AuthorityRefusedError(
+                        f"Stage {st.stage_id!r} has neither a pure function nor a durable effect executor."
+                    )
+                out_val, _ = self.ledger.execute_idempotent(
+                    op_id, intent_payload, lambda st_fn=st.fn, v=cur_val: st_fn(v)
+                )
             out_dg = domain_digest("vl.stage-output.v1", out_val)
             manifest_dg = domain_digest(
                 "vl.stage-manifest.v1",
