@@ -512,13 +512,10 @@ class EffectLedger:
             self._ensure_intent_locked(op_id, intent_dg)
             applied = self._effect_applied.get(op_id)
             if applied is not None:
-                if applied.get("intent_digest") != intent_dg:
-                    raise AuthorityRefusedError(f"Conflicting effect receipt under op_id={op_id!r}!")
-                self._commit_locked(
-                    op_id, intent_dg, applied["result"],
-                    effect_receipt_digest=applied["effect_receipt_digest"],
+                raise AuthorityRefusedError(
+                    f"Operation {op_id!r} has an effect-owner receipt; "
+                    "resume through execute_with_durable_effect_executor so its authority can verify the receipt."
                 )
-                return applied["result"], False
 
             result = effect_fn()
             self._commit_locked(op_id, intent_dg, result)
