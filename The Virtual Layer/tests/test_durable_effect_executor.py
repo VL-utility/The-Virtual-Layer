@@ -262,6 +262,17 @@ def test_external_effect_recovery_does_not_reapply_committed_effect(
     assert executor.applied_count() == 1
     assert ledger.is_committed("operation-atomic-1")
     assert ledger.get_committed_result("operation-atomic-1") == result
+
+# A committed external effect must use the effect-owner authority for every replay.
+with pytest.raises(AuthorityRefusedError):
+    ledger.execute_idempotent(
+        "operation-atomic-1", {"amount": 17}, lambda: {"value": -1}
+    )
+replayed_result, replayed_now = ledger.execute_with_durable_effect_executor(
+    "operation-atomic-1", {"amount": 17}, executor
+)
+assert replayed_result == result
+assert replayed_now is False
     assert wal_path.read_bytes().endswith(b"\n")
 
     # The same operation identity cannot be reinterpreted with another intent.
@@ -315,3 +326,10 @@ def test_legacy_callback_path_remains_explicitly_for_pure_operations(tmp_path: P
     assert executed is True
     assert replayed is False
     assert calls == [1]
+
+external_executor = SQLiteEffectExecutor(tmp_path / "external.sqlite")
+with pytest.raises(AuthorityRefusedError):
+    ledger.execute_with_durable_effect_executor(
+        "pure-op", {"kind": "deterministic", "input": 4}, external_executor
+    )
+assert external_executor.applied_count() == 0
