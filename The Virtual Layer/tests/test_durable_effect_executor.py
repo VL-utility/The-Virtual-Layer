@@ -14,8 +14,12 @@ import pytest
 from vl.authority import (
     AuthorityRefusedError,
     DurableEffectExecutor,
+    ContinuityStageSpec,
+    Ed25519Keypair,
+    Ed25519QuorumCluster,
     EffectExecutionReceipt,
     EffectLedger,
+    GenesisContinuityRunner,
 )
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
@@ -72,13 +76,17 @@ class SQLiteEffectExecutor:
                     operation_id, intent_digest, receipt_digest, result, False
                 )
 
-            if not isinstance(intent_payload, dict) or type(intent_payload.get("amount")) is not int:
-                raise ValueError("test executor requires an integer amount")
+            amount = intent_payload.get("amount") if isinstance(intent_payload, dict) else None
+            if amount is None and isinstance(intent_payload, dict):
+                source = intent_payload.get("input")
+                amount = source.get("amount") if isinstance(source, dict) else source
+            if type(amount) is not int:
+                raise ValueError("test executor requires an integer amount or integer pipeline input")
             row = db.execute(
                 "SELECT value FROM application_state WHERE singleton = 1"
             ).fetchone()
             current_value = row[0]
-            result = {"value": current_value + intent_payload["amount"]}
+            result = {"value": current_value + amount}
             result_json = json.dumps(result, sort_keys=True, separators=(",", ":"))
             receipt_material = json.dumps(
                 {
@@ -334,3 +342,71 @@ def test_legacy_callback_path_remains_explicitly_for_pure_operations(tmp_path: P
         )
     assert external_executor.applied_count() == 0
     
+
+
+def _quorum_for_test() -> Ed25519QuorumCluster:
+    signers = {
+        f"node-{i}": Ed25519Keypair.from_seed(bytes([i * 17 + j for j in range(32)]))
+        for i in range(1, 4)
+    }
+    return Ed25519QuorumCluster("lineage.durable-effect.test", signers)
+
+
+def test_continuity_stage_can_use_durable_effect_owner_and_recover(tmp_path: Path) -> None:
+    executor = SQLiteEffectExecutor(tmp_path / "pipeline-effect.sqlite")
+    state_dir = tmp_path / "pipeline-state"
+    initial_input = {"amount": 23}
+    stage = ContinuityStageSpec(
+        stage_id="external-write",
+        target_ground_fingerprint="ground.external-write.v1",
+        effect_executor=executor,
+    )
+
+    first_runner = GenesisContinuityRunner(
+        pipeline_id="durable-pipeline",
+        initial_input=initial_input,
+        quorum=_quorum_for_test(),
+        state_dir=state_dir,
+    )
+    first = first_runner.run_stages(
+        [stage], participating_voters=("node-1", "node-2", "node-3")
+    )
+    assert first["final_value"] == {"value": 23}
+    assert executor.applied_count() == 1
+
+    # Simulate a restored/rolled-back pipeline checkpoint while the effect and
+    # effect-owner receipt remain durable. The same stage identity must replay
+    # the existing result without repeating the application-state mutation.
+    first_runner.checkpoint_path.unlink()
+    recovered_runner = GenesisContinuityRunner(
+        pipeline_id="durable-pipeline",
+        initial_input=initial_input,
+        quorum=_quorum_for_test(),
+        state_dir=state_dir,
+    )
+    recovered = recovered_runner.run_stages(
+        [stage], participating_voters=("node-1", "node-2", "node-3")
+    )
+    assert recovered["final_value"] == first["final_value"]
+    assert executor.applied_count() == 1
+    assert len(recovered["receipts"]) == 1
+
+    # A changed request under the same stage identity is rejected, not replayed.
+    conflicting_runner = GenesisContinuityRunner(
+        pipeline_id="durable-pipeline",
+        initial_input={"amount": 24},
+        quorum=_quorum_for_test(),
+        state_dir=tmp_path / "conflicting-state",
+    )
+    with pytest.raises(AuthorityRefusedError):
+        conflicting_runner.run_stages(
+            [stage], participating_voters=("node-1", "node-2", "node-3")
+        )
+    assert executor.applied_count() == 1
+
+
+def test_continuity_stage_requires_exactly_one_execution_mechanism() -> None:
+    with pytest.raises(ValueError):
+        ContinuityStageSpec("invalid-none", "ground.none")
+    with pytest.raises(ValueError):
+        ContinuityStageSpec("invalid-both", "ground.both", lambda value: value, object())
